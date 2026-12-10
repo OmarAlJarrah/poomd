@@ -1,7 +1,7 @@
 //! A client of the desktop's notification server (org.freedesktop.Notifications), over sd-bus.
 //!
 //! A notification is sent asynchronously: its ID comes back through a callback, which finds
-//! its call by the slot sd-bus is dispatching and answers with the call's cookie. Only
+//! its call by the slot sd-bus is dispatching and answers with the call's request. Only
 //! `server_check` and `notify_call` wait for a reply, for use at startup and before exiting.
 //!
 //! The client follows the name's owner, from the reply to `server_check` and then from the
@@ -41,7 +41,7 @@ pub const Wait = enum { connected, disconnected };
 
 /// The server's answer to `notify_send`: the call it answers, and the ID, or null on an error.
 pub const Reply = struct {
-    cookie: u64,
+    request: u64,
     notification_id: ?u32,
     /// Whether the server that answered has the name now. Only that server's notifications can
     /// be answered, since the bus delivers presses from the name alone, or closed by a call to
@@ -77,14 +77,17 @@ const destination = "org.freedesktop.Notifications";
 const object_path = "/org/freedesktop/Notifications";
 const interface = "org.freedesktop.Notifications";
 
-/// The server's signals, from the server alone: the bus delivers a broadcast under a rule with
-/// a well-known sender only when that name's owner sent it. Without the sender, any client of
-/// the bus, a sandboxed one included, could answer a question by broadcasting an ActionInvoked.
+/// The server's signals, as it broadcasts them: the bus delivers a broadcast under a rule with
+/// a well-known sender only when that name's owner sent it. The rules do not make a signal the
+/// server's: the bus delivers a signal sent to poomd alone whatever its rules say, and sd-bus
+/// matches a well-known sender with any. So each callback checks the sender itself, which the
+/// bus stamps on every message: `signal_from_owner` and `signal_from_bus`.
 const match_action = "type='signal',sender='" ++ destination ++ "',interface='" ++ interface ++
     "',path='" ++ object_path ++ "',member='ActionInvoked'";
 const match_closed = "type='signal',sender='" ++ destination ++ "',interface='" ++ interface ++
     "',path='" ++ object_path ++ "',member='NotificationClosed'";
-/// The bus itself sends this, under its own name, when the notification server starts or stops.
+/// The bus itself sends this, under its own name, when the notification server starts or stops;
+/// another client can send poomd one too.
 const match_owner = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus'," ++
     "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ destination ++ "'";
 
@@ -100,7 +103,7 @@ comptime {
 const notify_timeout_us = std.math.maxInt(u64);
 
 const Pending = struct {
-    cookie: u64,
+    request: u64,
     slot: *sd_bus.Slot,
 };
 
@@ -109,13 +112,14 @@ pub const Client = struct {
     call_timeout_us: u64,
     pending: BoundedArrayType(Pending, pending_max),
     match_slots: [3]?*sd_bus.Slot,
-    /// The cookie of the last Notify call sent.
-    cookie_sent_max: u64,
-    /// `cookie_sent_max` when the bus last said that a server left the name. A call up to it
+    /// The number of the last Notify call sent, counted from 1: a call's request. Not sd-bus's
+    /// cookie, which wraps after 2^32 messages to 2^31, so that it orders nothing.
+    request_last: u64,
+    /// `request_last` when the bus last said that a server left the name. A call up to it
     /// went to a server that has left the name, which may stay on the bus and never answer, and
     /// no question waits for it; the newest of them may have reached the next server, if sent
     /// after the change and before poomd read it.
-    owner_left_cookie_max: u64,
+    owner_left_request_max: u64,
     /// The unique name of the server that has the name, as the bus last said, while
     /// `owner_known`; empty for none.
     owner_buffer: [owner_length_max]u8,
@@ -138,8 +142,8 @@ pub const Client = struct {
             .call_timeout_us = call_timeout_us,
             .pending = .empty,
             .match_slots = @splat(null),
-            .cookie_sent_max = 0,
-            .owner_left_cookie_max = 0,
+            .request_last = 0,
+            .owner_left_request_max = 0,
             .owner_buffer = undefined,
             .owner_length = 0,
             .owner_known = false,
@@ -197,9 +201,9 @@ pub const Client = struct {
     /// Follows the notification server's name to its new owner, from a NameOwnerChanged
     /// signal. Unread, the change counts as a server leaving the name, to an owner unknown.
     pub fn owner_follow(client: *Client, change_read: ?OwnerChange) void {
-        assert(client.owner_left_cookie_max <= client.cookie_sent_max);
+        assert(client.owner_left_request_max <= client.request_last);
         const owner_left = if (change_read) |change| change.owner_left else true;
-        if (owner_left) client.owner_left_cookie_max = client.cookie_sent_max;
+        if (owner_left) client.owner_left_request_max = client.request_last;
         if (change_read) |change| {
             client.owner_set(change.owner_new);
         } else {
@@ -217,14 +221,22 @@ pub const Client = struct {
         assert(client.owner_length == owner.len);
     }
 
-    fn owner_sent(client: *const Client, message: ?*Message) bool {
+    /// Whether the server that has the name sent a reply. The bus delivers to poomd only the
+    /// replies to its own calls, from the connections it called. With the owner unknown, every
+    /// reply counts as the owner's: one ignored for good would leave its question unasked.
+    fn reply_from_owner(client: *const Client, message: ?*Message) bool {
         if (!client.owner_known) return true;
-        const sender = sd_bus.sd_bus_message_get_sender(message orelse return false) orelse
-            return false;
-        return std.mem.eql(u8, std.mem.span(sender), client.owner_buffer[0..client.owner_length]);
+        return sender_is(message orelse return false, client.owner_buffer[0..client.owner_length]);
     }
 
-    /// Sends a notification without waiting: returns the call's cookie, which the reply that
+    /// Whether the server that has the name sent a signal; false with the owner unknown, so
+    /// that no other client of the bus, a sandboxed one included, can press a button.
+    pub fn signal_from_owner(client: *const Client, message: *Message) bool {
+        if (!client.owner_known) return false;
+        return sender_is(message, client.owner_buffer[0..client.owner_length]);
+    }
+
+    /// Sends a notification without waiting: returns the call's request, which the reply that
     /// `callback` receives names, or null when the call could not be sent, or `pending` is full
     /// of calls to the server that has the name.
     pub fn notify_send(
@@ -249,17 +261,11 @@ pub const Client = struct {
             notify_timeout_us,
         );
         if (sent < 0) return null;
-        const slot_held = slot.?;
-        var cookie: u64 = 0;
-        if (sd_bus.sd_bus_message_get_cookie(message, &cookie) < 0) {
-            _ = sd_bus.sd_bus_slot_unref(slot_held);
-            return null;
-        }
-        assert(cookie > 0); // Sending sealed the message, which gave it a cookie.
-        assert(cookie > client.cookie_sent_max); // sd-bus numbers a connection's messages up.
-        client.pending.push(.{ .cookie = cookie, .slot = slot_held });
-        client.cookie_sent_max = cookie;
-        return cookie;
+        assert(slot != null); // sd-bus sets the slot whenever it sends.
+        client.request_last += 1;
+        client.pending.push(.{ .request = client.request_last, .slot = slot.? });
+        assert(client.request_last > client.owner_left_request_max);
+        return client.request_last;
     }
 
     /// Makes room in `pending` by releasing its oldest call, when that call went to a server
@@ -270,11 +276,11 @@ pub const Client = struct {
         assert(client.pending.count > 0);
         var oldest: u32 = 0;
         for (client.pending.slice(), 0..) |entry, index| {
-            if (entry.cookie < client.pending.get(oldest).cookie) oldest = @intCast(index);
+            if (entry.request < client.pending.get(oldest).request) oldest = @intCast(index);
         }
-        if (client.pending.get(oldest).cookie > client.owner_left_cookie_max) return false;
+        if (client.pending.get(oldest).request > client.owner_left_request_max) return false;
         const removed = client.pending.swap_remove(oldest);
-        assert(removed.cookie <= client.owner_left_cookie_max);
+        assert(removed.request <= client.owner_left_request_max);
         _ = sd_bus.sd_bus_slot_unref(removed.slot);
         return true;
     }
@@ -289,13 +295,14 @@ pub const Client = struct {
             if (entry.slot != slot) continue;
             const removed = client.pending.swap_remove(@intCast(index));
             assert(removed.slot == slot);
-            assert(removed.cookie > 0);
+            assert(removed.request > 0);
+            assert(removed.request <= client.request_last);
             _ = sd_bus.sd_bus_slot_unref(removed.slot);
             const notification_id = if (message) |reply| reply_read(reply) else null;
             return .{
-                .cookie = removed.cookie,
+                .request = removed.request,
                 .notification_id = notification_id,
-                .from_owner = client.owner_sent(message),
+                .from_owner = client.reply_from_owner(message),
             };
         }
         return null;
@@ -496,6 +503,19 @@ pub fn closed_read(message: *Message) ?u32 {
     if (sd_bus.sd_bus_message_read(message, "uu", &notification_id, &reason) <= 0) return null;
     if (notification_id == 0) return null;
     return notification_id;
+}
+
+/// Whether the bus itself sent a signal: it sends under its own name, which no client can own.
+pub fn signal_from_bus(message: *Message) bool {
+    return sender_is(message, "org.freedesktop.DBus");
+}
+
+/// Whether `name` sent the message. The bus stamps every message's sender, so that a client can
+/// pass for no other.
+fn sender_is(message: *Message, name: []const u8) bool {
+    assert(name.len <= owner_length_max);
+    const sender = sd_bus.sd_bus_message_get_sender(message) orelse return false;
+    return std.mem.eql(u8, std.mem.span(sender), name);
 }
 
 /// The change a NameOwnerChanged signal reports for the notification server; null when it is
