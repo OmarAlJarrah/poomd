@@ -167,7 +167,6 @@ const Schedule = struct {
             if (due.call) |call| _ = sd_bus.sd_bus_message_unref(call);
         }
         schedule.count = 0;
-        assert(schedule.count == 0);
     }
 };
 
