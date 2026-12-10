@@ -267,8 +267,9 @@ freezes until the kernel's OOM killer acts.
    without a notification; poomd refuses `POOMD_TEST_ANSWER` without `POOMD_ONLY_CGROUP`.
    Point `XDG_RUNTIME_DIR` at a scratch directory, and `DBUS_SESSION_BUS_ADDRESS` at the
    private bus.
-5. Check the outcome in poomd's log: paused, then killed or resumed. A resumed process grows to
-   its limit and is not paused again.
+5. Check the outcome in poomd's log: paused, then killed or resumed. A resumed process is spared
+   until its size doubles (and rises by at least 1 GiB) while memory is low and falling, then is
+   paused a second time.
 6. For a restart, stop a process in a probe scope with `kill -STOP`, write its line to the state
    file (`paused PID START SIZE NOTIFICATION NAME`, with START field 22 of `/proc/PID/stat`),
    start poomd, and check that it adopts it. Include a stopped process outside the probe cgroup:

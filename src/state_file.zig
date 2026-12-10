@@ -95,7 +95,7 @@ fn records_decode(text: []const u8, path: []const u8, records: []Record) u32 {
 }
 
 pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
-    assert(buffer.len >= paused_line_length_max);
+    assert(buffer.len >= line_length_max);
     const line = switch (record.*) {
         .paused => |paused| line: {
             const process = &paused.process;
@@ -123,7 +123,7 @@ pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
             }) catch unreachable;
         },
     };
-    assert(line.len <= paused_line_length_max);
+    assert(line.len <= line_length_max);
     return line;
 }
 

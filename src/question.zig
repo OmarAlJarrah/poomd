@@ -309,32 +309,32 @@ fn member_line_write(
 
     var size_buffer: [size_length_max]u8 = undefined;
     const size = size_format(subject.process.size_bytes, &size_buffer);
-    const line = if (subject.size_bytes_resumed) |resumed_bytes| line: {
-        const growth = subject.growth.?;
-        var resumed_buffer: [size_length_max]u8 = undefined;
-        var growth_buffer: [size_length_max]u8 = undefined;
-        const resumed = size_format(resumed_bytes, &resumed_buffer);
-        const grew = size_format(growth.bytes, &growth_buffer);
-        const span = span_tenths(growth.within_ms);
-        break :line std.fmt.bufPrint(buffer, line_doubled_format, .{
-            name_escaped,
-            subject.process.identity.pid,
-            resumed,
-            size,
-            grew,
-            span.whole,
-            span.tenth,
-        }) catch unreachable;
-    } else if (subject.growth) |growth| line: {
+    const line = if (subject.growth) |growth| line: {
         var growth_buffer: [size_length_max]u8 = undefined;
         const grew = size_format(growth.bytes, &growth_buffer);
         const span = span_tenths(growth.within_ms);
+        if (subject.size_bytes_resumed) |resumed_bytes| {
+            var resumed_buffer: [size_length_max]u8 = undefined;
+            const resumed = size_format(resumed_bytes, &resumed_buffer);
+            break :line std.fmt.bufPrint(buffer, line_doubled_format, .{
+                name_escaped,
+                subject.process.identity.pid,
+                resumed,
+                size,
+                grew,
+                span.whole,
+                span.tenth,
+            }) catch unreachable;
+        }
         break :line std.fmt.bufPrint(buffer, line_growth_format, .{
             name_escaped, subject.process.identity.pid, grew, span.whole, span.tenth, size,
         }) catch unreachable;
-    } else std.fmt.bufPrint(buffer, line_restored_format, .{
-        name_escaped, subject.process.identity.pid, size,
-    }) catch unreachable;
+    } else line: {
+        assert(subject.size_bytes_resumed == null);
+        break :line std.fmt.bufPrint(buffer, line_restored_format, .{
+            name_escaped, subject.process.identity.pid, size,
+        }) catch unreachable;
+    };
     assert(line.len <= line_member_length_max);
     return line;
 }

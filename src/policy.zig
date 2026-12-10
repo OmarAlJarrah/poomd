@@ -491,7 +491,17 @@ test "growers_find: matches a brute-force search on random tables" {
 fn growths_brute_force(search: GrowerSearch, growths: []u64) usize {
     var count: usize = 0;
     for (search.processes, search.sizes_bytes_start) |*entry, size_bytes_start| {
-        if (spared_below_mark(search.spared, entry.identity, entry.size_bytes)) continue;
+        // Compute spared eligibility directly rather than calling `spared_below_mark`.
+        var spared = false;
+        for (search.spared) |candidate| {
+            if (!candidate.identity.eql(entry.identity)) continue;
+            const mark = @max(
+                candidate.size_bytes_resumed +| candidate.size_bytes_resumed,
+                candidate.size_bytes_resumed +| gib,
+            );
+            if (mark == std.math.maxInt(u64) or entry.size_bytes < mark) spared = true;
+        }
+        if (spared) continue;
         if (identities_contain(search.excluded, entry.identity)) continue;
         const growth_bytes = entry.size_bytes -| size_bytes_start;
         if (growth_bytes < search.growth_bytes_min) continue;

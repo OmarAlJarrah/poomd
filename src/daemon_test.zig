@@ -1339,3 +1339,41 @@ test "a reused PID does not inherit the old process's spared mark" {
     try testing.expectEqual(2, simulation.signaled_count(100, .stop));
     try testing.expectEqual(null, simulation.questions.get(1).subjects.get(0).size_bytes_resumed);
 }
+
+test "a full spared table evicts the oldest entry and a restored mark stays enforced" {
+    // Restoring 4 spared processes fills spared_max (4): PID 10 is spared at 2 GiB (mark 4 GiB),
+    // so growing to 3 GiB does not pause it. Sparing a 5th process evicts PID 10, making it
+    // eligible again below 4 GiB.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11, 12, 13, 14 }) |pid| simulation.process_add(pid, 2 * gib);
+    simulation.get(14).state = .stopped;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+    daemon.restore(&.{
+        .{ .spared = .{ .process = simulation.get(10).process } },
+        .{ .spared = .{ .process = simulation.get(11).process } },
+        .{ .spared = .{ .process = simulation.get(12).process } },
+        .{ .spared = .{ .process = simulation.get(13).process } },
+        .{ .paused = .{ .process = simulation.get(14).process, .notification_id = 0 } },
+    });
+    try testing.expectEqual(4, daemon.spared.count);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    // PID 10 grows to 3 GiB while memory is low and falling: restored 4 GiB mark spares it.
+    simulation.grow(10, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(0, simulation.signaled_count(10, .stop));
+
+    // Resuming PID 14 spares it and evicts PID 10 (the oldest spared record).
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+    try testing.expectEqual(4, daemon.spared.count);
+
+    simulation.grow(10, 500 * mib); // 3.5 GiB, still under old 4 GiB mark, now eligible.
+    simulation.available_set(available_low_bytes - 500 * mib);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(1, simulation.signaled_count(10, .stop));
+    try testing.expectEqual(null, simulation.questions.get(1).subjects.get(0).size_bytes_resumed);
+}
