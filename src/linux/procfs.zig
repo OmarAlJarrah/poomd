@@ -364,6 +364,8 @@ test stat_parse {
 }
 
 test "dir_open: reads cgroup, status and stat from this test's pinned /proc directory" {
+    // Opens this test process's /proc/PID directory descriptor and reads all three files through
+    // openat, verifying the pinned read path works end to end.
     const dir_fd = dir_open(linux.getpid()).?;
     defer _ = linux.close(dir_fd);
     try std.testing.expect(cgroup_read_at(dir_fd) != null);

@@ -612,7 +612,11 @@ fn function_name(trimmed: []const u8) []const u8 {
     assert(start <= trimmed.len);
     var end = start;
     for (trimmed[start..]) |character| {
-        if (character != '_' and !std.ascii.isAlphanumeric(character)) break;
+        if (character == '_') {
+            end += 1;
+            continue;
+        }
+        if (!std.ascii.isAlphanumeric(character)) break;
         end += 1;
     }
     assert(end <= trimmed.len);
@@ -764,12 +768,15 @@ test assertions_count {
 }
 
 test function_ends_on_its_line {
+    // A trailing inline comment must not hide a one-line function's closing brace.
     try std.testing.expect(function_ends_on_its_line("fn empty() void {}"));
     try std.testing.expect(function_ends_on_its_line("fn empty() void {} // Nothing to do."));
     try std.testing.expect(!function_ends_on_its_line("fn open() void { // Comment."));
 }
 
 test "text_check: empty function name does not crash, and nested unclosed reports inner line" {
+    // Runs text_check on an unnamed multiline function and a nested unclosed method, verifying
+    // no crash and that function_end points at the innermost unclosed function.
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -792,6 +799,7 @@ test "text_check: empty function name does not crash, and nested unclosed report
 }
 
 test "file_imported_check: a commented-out import does not pass" {
+    // Anchoring the import search at a newline prevents a commented-out import line from passing.
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

@@ -17,10 +17,10 @@
 //!
 //! The cost, roughly: a check reads /proc/meminfo every 500 ms. Only when RAM available is
 //! within twice the threshold, now or by the next check, does it scan /proc: the cgroup file of
-//! every process on the system, kernel threads included, then a pinned /proc/PID directory fd and
-//! the cgroup, status and stat files of those in app.slice and background.slice, two reads a file.
-//! Each of the two scan tables takes 192 KiB: 4096 processes of 40 bytes, and beside each its size
-//! when the window started.
+//! every process on the system, kernel threads included, then a pinned /proc/PID directory
+//! descriptor and the cgroup, status and stat files of those in app.slice and background.slice,
+//! two reads a file. Each of the two scan tables takes 192 KiB: 4096 processes of 40 bytes, and
+//! beside each its size when the window started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with

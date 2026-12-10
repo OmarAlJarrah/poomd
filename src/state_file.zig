@@ -190,7 +190,11 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
         const got = linux.write(fd, bytes[written..].ptr, bytes.len - written);
         const write_errno = linux.errno(got);
         if (write_errno == .INTR) continue;
-        if (write_errno != .SUCCESS or got == 0) {
+        if (write_errno != .SUCCESS) {
+            _ = linux.unlink(path);
+            return false;
+        }
+        if (got == 0) {
             _ = linux.unlink(path);
             return false;
         }

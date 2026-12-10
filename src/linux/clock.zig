@@ -25,7 +25,11 @@ pub fn sleep_ms(duration_ms: u64) void {
     var remaining: linux.timespec = undefined;
     for (0..sleep_interrupts_max) |_| {
         const slept = linux.nanosleep(&request, &remaining);
-        if (linux.errno(slept) != .INTR) break;
+        const sleep_errno = linux.errno(slept);
+        assert(sleep_errno == .SUCCESS or sleep_errno == .INTR);
+        if (sleep_errno != .INTR) break;
+        if (remaining.sec < 0) break;
+        if (remaining.nsec < 0) break;
         request = remaining;
     }
 }

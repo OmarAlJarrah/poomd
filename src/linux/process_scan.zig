@@ -162,7 +162,8 @@ fn entries_scan(filter: *const Filter, entries: []const u8, table: []Process, co
         const name = std.mem.sliceTo(name_bytes, 0);
         offset += record.reclen;
 
-        if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
+        if (name.len == 0) continue;
+        if (!std.ascii.isDigit(name[0])) continue;
         const pid = std.fmt.parseInt(linux.pid_t, name, 10) catch continue;
         if (pid <= 0) continue;
         if (pid == filter.pid_own) continue;
@@ -302,10 +303,10 @@ test "scan and admitted: find this test's own process, and reject a mismatched s
     // among the rest, and verify that `admitted` checks start_ticks as well as PID.
     const pid = linux.getpid();
     const cgroup_file = procfs.cgroup_read(pid).?;
-    const cgroup_src = cgroup_v2_path(cgroup_file).?;
+    const cgroup_path = cgroup_v2_path(cgroup_file).?;
     var cgroup_buffer: [linux.PATH_MAX]u8 = undefined;
-    const cgroup = cgroup_buffer[0..cgroup_src.len];
-    @memcpy(cgroup, cgroup_src);
+    const cgroup = cgroup_buffer[0..cgroup_path.len];
+    @memcpy(cgroup, cgroup_path);
     const filter = Filter{
         .uid = linux.getuid(),
         .pid_own = if (pid == 1) 2 else 1, // Not this process, so that the scan may admit it.

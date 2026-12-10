@@ -170,8 +170,8 @@ const Simulation = struct {
     fn process_state(simulation: *Simulation, identity: process.Identity) process.State {
         const simulated = simulation.find(identity) orelse return .gone;
         const state = simulated.state;
-        if (state == .running and identity.pid == simulation.stop_after_running_pid) {
-            simulated.state = .stopped;
+        if (state == .running) {
+            if (identity.pid == simulation.stop_after_running_pid) simulated.state = .stopped;
         }
         return state;
     }
@@ -349,25 +349,33 @@ test "an answer whose signal fails keeps the process paused, and asks again late
 }
 
 test "after the notification server stops and restarts, the question is asked once on start" {
+    // Clearing an active notification marks the state file dirty; a subsequent server event when
+    // no notification ID is on screen does not rewrite the file needlessly.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
     tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
 
     // Server stops: notification state clears without firing a Notify while no server runs.
+    daemon.state_dirty = false;
     tick_with(&daemon, .server_stopped, 1500);
+    try testing.expect(daemon.state_dirty);
     try testing.expectEqual(1, simulation.request_last);
     try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
     try testing.expectEqual(0, daemon.pauses.get(0).request);
 
-    // Server comes back: asked again at once, once.
+    // Server comes back: asked again at once, once, without dirtying state again until replied.
+    daemon.state_dirty = false;
     tick_with(&daemon, .server_started, 2000);
+    try testing.expect(!daemon.state_dirty);
     try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(2, daemon.pauses.get(0).request);
     try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
 }
 
 test "a notification server that stops and stays down is retried after the repeat interval" {
+    // Without a follow-up server_started event, poomd retries once the repeat interval elapses so
+    // a D-Bus-activatable notification server can still be brought back.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
