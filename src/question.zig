@@ -313,31 +313,64 @@ fn body_write(
 ) [:0]const u8 {
     assert(subjects.len > 0);
     assert(descriptions.len == subjects.len);
+    const closing: []const u8 = if (subjects.len == 1)
+        line_closing_single
+    else
+        line_closing_group;
+    return subjects_body_write(.{
+        .subjects = subjects,
+        .descriptions = descriptions,
+        .memory = memory,
+        .closing = closing,
+        .escaped_buffer = &buffers.escaped,
+        .output = &buffers.body,
+    });
+}
 
-    const name_escaped = markup_escape(subjects[0].process.name_slice(), &buffers.escaped);
+const SubjectsBody = struct {
+    subjects: []const Subject,
+    descriptions: []const Description,
+    memory: ?procfs.Memory,
+    closing: []const u8,
+    escaped_buffer: *[escaped_length_max]u8,
+    output: []u8,
+};
+
+fn subjects_body_write(options: SubjectsBody) [:0]const u8 {
+    assert(options.subjects.len > 0);
+    assert(options.subjects.len <= members_max);
+    assert(options.descriptions.len == options.subjects.len);
+    assert(options.output.len > options.closing.len);
+
+    const name_escaped = markup_escape(
+        options.subjects[0].process.name_slice(),
+        options.escaped_buffer,
+    );
     var length: usize = 0;
-    for (subjects, 0..) |*subject, index| {
+    for (options.subjects, 0..) |*subject, index| {
         if (index > 0) {
-            buffers.body[length] = '\n';
+            options.output[length] = '\n';
             length += 1;
         }
-        length += member_line_write(subject, name_escaped, buffers.body[length..]).len;
+        length += member_line_write(subject, name_escaped, options.output[length..]).len;
     }
-    length += description_lines_write(descriptions, &buffers.escaped, buffers.body[length..]);
-    if (memory) |reading| {
+    length += description_lines_write(
+        options.descriptions,
+        options.escaped_buffer,
+        options.output[length..],
+    );
+    if (options.memory) |reading| {
         var available_buffer: [size_length_max]u8 = undefined;
         const available = size_format(reading.ram_bytes_available, &available_buffer);
-        const line = std.fmt.bufPrint(buffers.body[length..], line_memory_format, .{
+        const line = std.fmt.bufPrint(options.output[length..], line_memory_format, .{
             available_percent(reading), available,
         }) catch unreachable;
         length += line.len;
     }
-    const closing: []const u8 = if (subjects.len == 1) line_closing_single else line_closing_group;
-    assert(length + closing.len <= body_length_max);
-    @memcpy(buffers.body[length..][0..closing.len], closing);
-    length += closing.len;
-    buffers.body[length] = 0;
-    return buffers.body[0..length :0];
+    length += slice_append(options.output[length .. options.output.len - 1], options.closing);
+    assert(length < options.output.len);
+    options.output[length] = 0;
+    return options.output[0..length :0];
 }
 
 /// Appends the biggest grower's command line, and the shared working directory and application
@@ -450,7 +483,7 @@ fn member_line_write(
     return line;
 }
 
-/// The note's text after an answer takes effect, into `buffers`.
+/// The note's text for an answer outcome, resume mark, or watch-only report, into `buffers`.
 pub fn note_write(note: *const Note, buffers: *NoteBuffers) Text {
     const text = switch (note.*) {
         .ended => |ended| note_ended_write(
@@ -712,28 +745,16 @@ fn note_watched_write(
             0,
         ) catch unreachable;
 
-    const name_escaped = markup_escape(name, &buffers.escaped);
-    var length: usize = 0;
-    for (subjects, 0..) |*subject, index| {
-        if (index > 0) {
-            buffers.body[length] = '\n';
-            length += 1;
-        }
-        length += member_line_write(subject, name_escaped, buffers.body[length..]).len;
-    }
-    length += description_lines_write(descriptions, &buffers.escaped, buffers.body[length..]);
-    if (memory) |reading| {
-        var available_buffer: [size_length_max]u8 = undefined;
-        const available = size_format(reading.ram_bytes_available, &available_buffer);
-        const line = std.fmt.bufPrint(buffers.body[length..], line_memory_format, .{
-            available_percent(reading), available,
-        }) catch unreachable;
-        length += line.len;
-    }
-    length += slice_append(buffers.body[length..], note_watched_closing);
-    assert(length <= note_body_length_max);
-    buffers.body[length] = 0;
-    return .{ .summary = summary, .body = buffers.body[0..length :0] };
+    const body = subjects_body_write(.{
+        .subjects = subjects,
+        .descriptions = descriptions,
+        .memory = memory,
+        .closing = note_watched_closing,
+        .escaped_buffer = &buffers.escaped,
+        .output = &buffers.body,
+    });
+    assert(body.len <= note_body_length_max);
+    return .{ .summary = summary, .body = body };
 }
 
 fn slice_append(output: []u8, text: []const u8) usize {
@@ -1191,13 +1212,13 @@ test note_write {
             .stopped_seen = false,
         },
     };
-    const watch_desc = [_]Description{
+    const watch_descriptions = [_]Description{
         .{ .command = "", .directory = "~/repo", .application = "Alacritty" },
         .{ .command = "", .directory = "~/repo", .application = "Alacritty" },
     };
     const watched_one = note_write(&.{ .watched = .{
         .subjects = watch_subjects[0..1],
-        .descriptions = watch_desc[0..1],
+        .descriptions = watch_descriptions[0..1],
         .memory = watch_memory,
     } }, &buffers);
     try std.testing.expectEqualStrings("poomd would have paused node", watched_one.summary);
@@ -1212,7 +1233,7 @@ test note_write {
 
     const watched_group = note_write(&.{ .watched = .{
         .subjects = &watch_subjects,
-        .descriptions = &watch_desc,
+        .descriptions = &watch_descriptions,
         .memory = null,
     } }, &buffers);
     try std.testing.expectEqualStrings(
@@ -1223,22 +1244,26 @@ test note_write {
     try std.testing.expect(std.mem.indexOf(u8, watched_group.body, "Directory: ~/repo") != null);
 
     const max_u64 = std.math.maxInt(u64);
-    const max_dir: [directory_length_max]u8 = @splat('&');
-    const max_app: [application_length_max]u8 = @splat('&');
+    const max_directory: [directory_length_max]u8 = @splat('&');
+    const max_application: [application_length_max]u8 = @splat('&');
     var full_watch: [members_max]Subject = undefined;
-    var full_watch_desc: [members_max]Description = undefined;
-    for (&full_watch, &full_watch_desc) |*entry, *desc| {
+    var full_watch_descriptions: [members_max]Description = undefined;
+    for (&full_watch, &full_watch_descriptions) |*entry, *description| {
         entry.* = .{
             .process = process_test("&&&&&&&&&&&&&&&", std.math.maxInt(i32), max_u64),
             .growth = .{ .bytes = max_u64, .within_ms = max_u64 },
             .size_bytes_resumed = max_u64,
             .stopped_seen = false,
         };
-        desc.* = .{ .command = "", .directory = &max_dir, .application = &max_app };
+        description.* = .{
+            .command = "",
+            .directory = &max_directory,
+            .application = &max_application,
+        };
     }
     const longest_watched = note_write(&.{ .watched = .{
         .subjects = &full_watch,
-        .descriptions = &full_watch_desc,
+        .descriptions = &full_watch_descriptions,
         .memory = .{
             .ram_bytes_total = max_u64,
             .ram_bytes_available = max_u64,
@@ -1248,5 +1273,12 @@ test note_write {
     try std.testing.expectEqualStrings(
         "poomd would have paused 16 &&&&&&&&&&&&&&& processes",
         longest_watched.summary,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, longest_watched.body, "Command:") == null);
+    const expected_watch_amps = members_max * name_length_max +
+        directory_length_max + application_length_max;
+    try std.testing.expectEqual(
+        expected_watch_amps,
+        std.mem.count(u8, longest_watched.body, "&amp;"),
     );
 }

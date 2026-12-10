@@ -220,6 +220,8 @@ fn flag_parse(
     comptime flag: Flag,
     text: []const u8,
 ) union(enum) { valid: bool, invalid: Invalid } {
+    assert(flag.variable.len > 0);
+    assert(std.mem.startsWith(u8, flag.variable, "POOMD_"));
     if (std.mem.eql(u8, text, "0")) return .{ .valid = false };
     if (std.mem.eql(u8, text, "1")) return .{ .valid = true };
     return .{ .invalid = invalid_of(flag.variable, text, .not_zero_or_one) };

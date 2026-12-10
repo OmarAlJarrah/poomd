@@ -43,7 +43,7 @@ pub fn EffectsType(comptime Context: type) type {
             replaces_id: u32,
         ) ?u64,
         question_close: fn (context: *Context, notification_id: u32) void,
-        /// Sends an outcome or resume note without waiting for a reply.
+        /// Sends an outcome, resume, or watch-only note without waiting for a reply.
         note_send: fn (context: *Context, note: *const question.Note) void,
         monitor_open: fn (context: *Context) void,
     };
@@ -210,6 +210,7 @@ pub fn DaemonType(
             assert(daemon.groups.count == 0);
             assert(daemon.quitting.count == 0);
             assert(daemon.endings.count == 0);
+            assert(daemon.reported.count == 0);
             assert(daemon.spared.count == 0);
             var restored_ids: [limits.pauses_max]u32 = @splat(0);
             for (records, 0..) |*record, index| {
@@ -380,26 +381,26 @@ pub fn DaemonType(
             daemon.memory_last = memory;
 
             var prescan_index: ?u1 = null;
-            const given_back = daemon.reported_give_back(&prescan_index);
-            const available_effective = @min(
+            const given_back_bytes = daemon.reported_give_back(&prescan_index);
+            const available_bytes_effective = @min(
                 memory.ram_bytes_total,
-                memory.ram_bytes_available +| given_back,
+                memory.ram_bytes_available +| given_back_bytes,
             );
-            const free_effective = memory.free_bytes() +| given_back;
-            const available_next = daemon.available_project(.{
-                .available_bytes = available_effective,
+            const free_bytes_effective = memory.free_bytes() +| given_back_bytes;
+            const available_bytes_next = daemon.available_project(.{
+                .available_bytes = available_bytes_effective,
                 .now_ms = now_ms,
             });
             const assessment = policy.memory_assess(.{
                 .ram_bytes_total = memory.ram_bytes_total,
-                .available_bytes = available_effective,
-                .available_bytes_next = available_next,
-                .free_bytes = free_effective,
+                .available_bytes = available_bytes_effective,
+                .available_bytes_next = available_bytes_next,
+                .free_bytes = free_bytes_effective,
                 .free_bytes_peak = if (daemon.window) |window| window.free_bytes_peak else null,
                 .available_percent_low = daemon.config.available_percent_low,
                 .fall_bytes_min = daemon.config.fall_bytes_min,
             });
-            daemon.reading_last = .{ .available_bytes = available_effective, .ms = now_ms };
+            daemon.reading_last = .{ .available_bytes = available_bytes_effective, .ms = now_ms };
             if (!assessment.low) {
                 daemon.episode_pause_count = 0;
                 daemon.reported.clear();
@@ -413,21 +414,18 @@ pub fn DaemonType(
 
             const current_index = prescan_index orelse daemon.scan();
             const window = if (daemon.window) |*window| window else {
-                daemon.window_start(current_index, free_effective, now_ms);
+                daemon.window_start(current_index, free_bytes_effective, now_ms);
                 return memory;
             };
             assert(now_ms >= window.start_ms);
-            window.free_bytes_peak = @max(window.free_bytes_peak, free_effective);
+            window.free_bytes_peak = @max(window.free_bytes_peak, free_bytes_effective);
             var acted_count: u32 = 0;
             if (assessment.low and assessment.falling) {
-                acted_count = if (daemon.config.watch_only)
-                    daemon.growers_report(current_index, memory, now_ms)
-                else
-                    daemon.growers_pause(current_index, now_ms);
+                acted_count = daemon.growers_act(current_index, memory, now_ms);
             }
             // After a pause or report, what those processes took is no longer a fall to act on.
             if (acted_count > 0 or now_ms - window.start_ms >= daemon.config.window_ms) {
-                daemon.window_start(current_index, free_effective, now_ms);
+                daemon.window_start(current_index, free_bytes_effective, now_ms);
             }
             return memory;
         }
@@ -498,50 +496,15 @@ pub fn DaemonType(
             daemon.window = .{ .start_ms = now_ms, .free_bytes_peak = free_bytes };
         }
 
-        /// Pauses the biggest grower in the window and any growers alike, grouped by name, as far
-        /// as the episode and pause table allow. Returns how many it paused.
-        fn growers_pause(daemon: *Daemon, current_index: u1, now_ms: u64) u32 {
-            const episode_left = daemon.config.pauses_per_episode_max - daemon.episode_pause_count;
-            if (episode_left == 0) return 0;
-            assert(episode_left <= limits.pauses_max);
-            const window = daemon.window.?;
-            assert(now_ms >= window.start_ms);
-
-            const count = daemon.table_counts[current_index];
-            const current = daemon.tables[current_index][0..count];
-            const sizes_start = daemon.sizes_bytes_start[current_index][0..count];
-            var growers: [limits.pauses_max]u32 = undefined;
-            const growers_count = daemon.growers_select(
-                current,
-                sizes_start,
-                growers[0..episode_left],
-            );
-            const paused_count = daemon.growers_stop(.{
-                .processes = current,
-                .sizes_start = sizes_start,
-                .growers = growers[0..growers_count],
-                .within_ms = now_ms - window.start_ms,
-                .now_ms = now_ms,
-            });
-            assert(paused_count <= episode_left);
-            daemon.episode_pause_count += paused_count;
-            if (daemon.episode_pause_count == daemon.config.pauses_per_episode_max) {
-                log.info("paused {d} processes since memory ran low; no more until it recovers", .{
-                    daemon.episode_pause_count,
-                });
-            }
-            return paused_count;
-        }
-
-        /// Watch-only counterpart of `growers_pause`: records and reports the growers act mode
-        /// would pause, grouped by name, without sending any signal.
-        fn growers_report(
+        /// Pauses (or reports, in watch-only mode) the biggest growers in the window and any
+        /// growers alike, grouped by name, as far as the episode and pause table allow. Returns
+        /// how many it acted on.
+        fn growers_act(
             daemon: *Daemon,
             current_index: u1,
             memory: procfs.Memory,
             now_ms: u64,
         ) u32 {
-            assert(daemon.config.watch_only);
             const episode_left = daemon.config.pauses_per_episode_max - daemon.episode_pause_count;
             if (episode_left == 0) return 0;
             assert(episode_left <= limits.pauses_max);
@@ -557,22 +520,31 @@ pub fn DaemonType(
                 sizes_start,
                 growers[0..episode_left],
             );
-            const reported_count = daemon.growers_report_groups(.{
-                .processes = current,
-                .sizes_start = sizes_start,
-                .growers = growers[0..growers_count],
-                .within_ms = now_ms - window.start_ms,
-                .memory = memory,
-            });
-            assert(reported_count <= episode_left);
-            daemon.episode_pause_count += reported_count;
+            const acted_count = if (daemon.config.watch_only)
+                daemon.growers_report_groups(.{
+                    .processes = current,
+                    .sizes_start = sizes_start,
+                    .growers = growers[0..growers_count],
+                    .within_ms = now_ms - window.start_ms,
+                    .memory = memory,
+                })
+            else
+                daemon.growers_stop(.{
+                    .processes = current,
+                    .sizes_start = sizes_start,
+                    .growers = growers[0..growers_count],
+                    .within_ms = now_ms - window.start_ms,
+                    .now_ms = now_ms,
+                });
+            assert(acted_count <= episode_left);
+            daemon.episode_pause_count += acted_count;
             if (daemon.episode_pause_count == daemon.config.pauses_per_episode_max) {
-                log.info(
-                    "reported {d} processes since memory ran low; no more until it recovers",
-                    .{daemon.episode_pause_count},
-                );
+                const verb = if (daemon.config.watch_only) "reported" else "paused";
+                log.info("{s} {d} processes since memory ran low; no more until it recovers", .{
+                    verb, daemon.episode_pause_count,
+                });
             }
-            return reported_count;
+            return acted_count;
         }
 
         const GrowersReport = struct {
@@ -600,19 +572,11 @@ pub fn DaemonType(
                 for (options.growers, group_of_grower[0..options.growers.len]) |grower, id| {
                     if (id != group_id) continue;
                     const entry = &options.processes[grower];
-                    assert(entry.size_bytes >= options.sizes_start[grower]);
-                    const growth_bytes = entry.size_bytes - options.sizes_start[grower];
-                    assert(growth_bytes >= daemon.config.growth_bytes_min);
-                    const resumed_size = if (daemon.spared_find(entry.identity)) |spared_index|
-                        daemon.spared.get(spared_index).size_bytes
-                    else
-                        null;
-                    members.push(.{
-                        .process = entry.*,
-                        .growth = .{ .bytes = growth_bytes, .within_ms = options.within_ms },
-                        .size_bytes_resumed = resumed_size,
-                        .stopped_seen = false,
-                    });
+                    members.push(daemon.subject_build(.{
+                        .entry = entry,
+                        .size_bytes_start = options.sizes_start[grower],
+                        .within_ms = options.within_ms,
+                    }));
                     daemon.reported.push(.{
                         .identity = entry.identity,
                         .size_bytes_reported = entry.size_bytes,
@@ -634,6 +598,30 @@ pub fn DaemonType(
             }
             assert(reported_count == options.growers.len);
             return reported_count;
+        }
+
+        const SubjectBuild = struct {
+            entry: *const Process,
+            size_bytes_start: u64,
+            within_ms: u64,
+        };
+
+        fn subject_build(daemon: *const Daemon, options: SubjectBuild) question.Subject {
+            const entry = options.entry;
+            assert(entry.identity.pid > 0);
+            assert(entry.size_bytes >= options.size_bytes_start);
+            const growth_bytes = entry.size_bytes - options.size_bytes_start;
+            assert(growth_bytes >= daemon.config.growth_bytes_min);
+            const resumed_size = if (daemon.spared_find(entry.identity)) |spared_index|
+                daemon.spared.slice()[spared_index].size_bytes
+            else
+                null;
+            return .{
+                .process = entry.*,
+                .growth = .{ .bytes = growth_bytes, .within_ms = options.within_ms },
+                .size_bytes_resumed = resumed_size,
+                .stopped_seen = false,
+            };
         }
 
         fn growers_select(
@@ -686,19 +674,11 @@ pub fn DaemonType(
                     });
                     break;
                 }
-                assert(entry.size_bytes >= options.sizes_start[grower]);
-                const growth_bytes = entry.size_bytes - options.sizes_start[grower];
-                assert(growth_bytes >= daemon.config.growth_bytes_min);
-                const resumed_size = if (daemon.spared_find(entry.identity)) |spared_index|
-                    daemon.spared.get(spared_index).size_bytes
-                else
-                    null;
-                const subject = question.Subject{
-                    .process = entry.*,
-                    .growth = .{ .bytes = growth_bytes, .within_ms = options.within_ms },
-                    .size_bytes_resumed = resumed_size,
-                    .stopped_seen = false,
-                };
+                const subject = daemon.subject_build(.{
+                    .entry = entry,
+                    .size_bytes_start = options.sizes_start[grower],
+                    .within_ms = options.within_ms,
+                });
                 if (daemon.group_member_pause(&subject, &group_indices[group_id], options.now_ms)) {
                     // Remove any prior spared mark once paused again so groups and spared stay
                     // disjoint; a later resume sets a fresh mark from the new size.

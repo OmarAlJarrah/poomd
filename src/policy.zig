@@ -829,7 +829,7 @@ test reported_growth_bytes {
     );
 
     // Saturates cleanly when two reported growths exceed u64 max.
-    const huge_procs = [_]Process{
+    const huge_processes = [_]Process{
         process_test(1, 1, std.math.maxInt(u64) - 10),
         process_test(2, 2, std.math.maxInt(u64) - 10),
     };
@@ -839,6 +839,6 @@ test reported_growth_bytes {
     };
     try testing.expectEqual(
         std.math.maxInt(u64),
-        reported_growth_bytes(.{ .reported = &huge_reported, .processes = &huge_procs }),
+        reported_growth_bytes(.{ .reported = &huge_reported, .processes = &huge_processes }),
     );
 }

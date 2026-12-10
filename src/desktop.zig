@@ -295,6 +295,7 @@ pub const Desktop = struct {
         var described = note.*;
         var descriptions: [question.members_max]question.Description = undefined;
         if (note.* == .watched) {
+            assert(note.watched.descriptions.len == 0);
             const subjects = note.watched.subjects;
             assert(subjects.len > 0);
             assert(subjects.len <= question.members_max);
