@@ -285,6 +285,7 @@ test {
     _ = @import("integration_notifications.zig");
     _ = @import("linux/clock.zig");
     _ = @import("linux/process.zig");
+    _ = @import("linux/process_describe.zig");
     _ = @import("linux/process_scan.zig");
     _ = @import("linux/procfs.zig");
     _ = @import("log.zig");

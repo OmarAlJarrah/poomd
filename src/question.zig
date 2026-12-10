@@ -53,6 +53,15 @@ pub const Subject = struct {
     stopped_seen: bool,
 };
 
+/// What desktop.zig read of one member from /proc, made safe. An empty slice is unknown.
+pub const Description = struct {
+    command: []const u8,
+    directory: []const u8,
+    application: []const u8,
+
+    pub const empty = Description{ .command = "", .directory = "", .application = "" };
+};
+
 pub const Buffers = struct {
     summary: [summary_length_max + 1]u8,
     body: [body_length_max + 1]u8,
