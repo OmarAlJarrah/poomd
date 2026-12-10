@@ -97,6 +97,8 @@ pub const Desktop = struct {
 
     /// Initializes the desktop in place: its filter points into its own fields.
     pub fn init(desktop: *Desktop, client: notifications.Client, cgroup_required: []const u8) void {
+        assert(client.pending.count == 0);
+        for (client.match_slots) |slot| assert(slot == null);
         const uid = linux.getuid();
         for (
             policy.slices_admitted,
@@ -117,6 +119,11 @@ pub const Desktop = struct {
         };
         assert(desktop.filter.pid_own > 0);
         assert(desktop.filter.cgroups_admitted.len == policy.slices_admitted.len);
+    }
+
+    /// Releases the bus connection and every owned sd-bus slot.
+    pub fn deinit(desktop: *Desktop) void {
+        desktop.client.deinit();
     }
 
     /// Routes the notification server's signals to this desktop's callbacks.
@@ -255,6 +262,9 @@ pub const Desktop = struct {
     ) callconv(.c) c_int {
         const reply = notifications.reply_read(message orelse return 0) orelse return 0;
         assert(reply.cookie > 0);
+        assert(userdata != null);
+        const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
+        desktop.client.pending_finish(reply.cookie);
         event_record(userdata, .{ .notify_reply = .{
             .request = reply.cookie,
             .notification_id = reply.notification_id,

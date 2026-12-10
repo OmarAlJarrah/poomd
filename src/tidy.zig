@@ -30,6 +30,7 @@ const debt_markers = [_][]const u8{ "TO" ++ "DO", "FIX" ++ "ME", "XX" ++ "X", "H
 /// Dynamic allocation, which poomd does not do at all: only this test allocates.
 const allocation_markers = [_][]const u8{
     "Alloc" ++ "ator",
+    ".allo" ++ "cator",
     "std." ++ "heap",
     "Array" ++ "List",
     "Hash" ++ "Map",
@@ -38,6 +39,11 @@ const allocation_markers = [_][]const u8{
     "mal" ++ "loc(",
     "cal" ++ "loc(",
     "real" ++ "loc(",
+    "aligned_al" ++ "loc(",
+    "posix_mema" ++ "lign(",
+    "str" ++ "dup(",
+    "strn" ++ "dup(",
+    "as" ++ "printf(",
 };
 
 const assertion_marker = "assert" ++ "(";
@@ -809,6 +815,26 @@ test "file_imported_check: a commented-out import does not pass" {
     const commented = "test {\n    //     _ = @import(\"foo.zig\");\n}\n";
     try file_imported_check(gpa, commented, .{ .directory = "src/", .name = "foo.zig" }, &totals);
     try std.testing.expect(found.contains(.{ .line_number = 0, .rule = .file_imported }));
+}
+
+test "line_check: catches C and Zig dynamic allocation markers" {
+    // Verifies that C allocators and .allocator access draw the allocation finding outside tidy.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const cases = [_][]const u8{
+        "const a = std.testing." ++ "allocator;",
+        "const p = " ++ "cal" ++ "loc(1, 8);",
+        "const q = " ++ "real" ++ "loc(p, 16);",
+        "const s = " ++ "str" ++ "dup(x);",
+    };
+    for (cases) |line| {
+        var found = Findings.empty;
+        var totals = Totals.init(arena.allocator());
+        totals.findings = &found;
+        line_check(.{ .directory = "src/", .name = "sample.zig" }, 1, line, false, &totals);
+        try std.testing.expect(found.contains(.{ .line_number = 1, .rule = .allocation }));
+    }
 }
 
 test function_closes {

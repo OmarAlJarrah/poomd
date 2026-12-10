@@ -30,6 +30,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return @backingInt(Exit.bus_missing);
     }
     const bus = bus_opened.?;
+    defer _ = sd_bus.sd_bus_flush_close_unref(bus);
     const requested = sd_bus.sd_bus_request_name(bus, bus_name, 0);
     if (requested < 0) {
         // Without SD_BUS_NAME_QUEUE, EEXIST says that another connection owns the name; any
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .notification_id_last = 0,
         .schedule = .empty,
     };
+    defer server_one.schedule.deinit();
     const added = sd_bus.sd_bus_add_object(bus, null, object_path, method_callback, &server_one);
     if (added < 0) {
         info("could not serve {s} (errno {d})", .{ object_path, -added });
@@ -156,6 +158,16 @@ const Schedule = struct {
             }
         }
         assert(index == schedule.count);
+    }
+
+    /// Releases every pending Notify call reference still held when the server stops.
+    fn deinit(schedule: *Schedule) void {
+        assert(schedule.count <= due_max);
+        for (schedule.entries[0..schedule.count]) |due| {
+            if (due.call) |call| _ = sd_bus.sd_bus_message_unref(call);
+        }
+        schedule.count = 0;
+        assert(schedule.count == 0);
     }
 };
 
@@ -409,4 +421,6 @@ test Schedule {
         try std.testing.expect(schedule.add(.{ .notification_id = id, .due_ms = 0, .call = null }));
     }
     try std.testing.expect(!schedule.add(.{ .notification_id = 99, .due_ms = 0, .call = null }));
+    schedule.deinit();
+    try std.testing.expectEqual(0, schedule.count);
 }

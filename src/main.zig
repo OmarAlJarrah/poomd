@@ -88,14 +88,19 @@ pub fn main() noreturn {
         process.children_reap(children_reaped_max);
         switch (desktop.wait_until(tick_ms + config.interval_ms)) {
             .connected => {},
-            .disconnected => exit(.disconnected, "lost the session bus", .{}),
+            .disconnected => {
+                desktop.deinit();
+                exit(.disconnected, "lost the session bus", .{});
+            },
         }
     }
 }
 
+const pauses_max = 16;
+
 const Daemon = DaemonType(Desktop, Desktop.effects, .{
     .processes_max = 4096,
-    .pauses_max = 16,
+    .pauses_max = pauses_max,
     .spared_max = 64,
 });
 
@@ -138,6 +143,11 @@ comptime {
         @compileError("poomd.service must say: " ++ restart_prevent_line);
     }
     assert(Daemon.records_max <= state_file.records_max);
+    assert(notifications.pending_max >= 2 * pauses_max);
+    // Static buffers stay well below LimitMEMLOCK=8M, leaving room for code, libc and libsystemd.
+    const static_bytes = @sizeOf(Desktop) + @sizeOf(Daemon) + @sizeOf(@TypeOf(records)) +
+        @sizeOf(@TypeOf(state_path_buffer)) + @sizeOf(@TypeOf(state_path_new_buffer));
+    assert(static_bytes <= 1024 * 1024);
     // Startup waits at most five minutes for the notification server, timeouts included.
     const wait_ms_max = (server_attempts_max - 1) * server_attempt_interval_ms +
         server_attempts_max * (call_timeout_us / std.time.us_per_ms);
@@ -200,7 +210,7 @@ fn state_paths_init() void {
 
 /// Connects to the notification server, waiting for it while the session starts.
 fn desktop_open(cgroup_required: []const u8) void {
-    const client = notifications.Client.open(call_timeout_us) orelse
+    var client = notifications.Client.open(call_timeout_us) orelse
         exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
     for (0..server_attempts_max) |attempt| {
         if (client.server_check()) break;
@@ -209,11 +219,13 @@ fn desktop_open(cgroup_required: []const u8) void {
         });
         if (attempt + 1 < server_attempts_max) clock.sleep_ms(server_attempt_interval_ms);
     } else {
+        client.deinit();
         exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
     }
 
     desktop.init(client, cgroup_required);
     if (!desktop.subscribe()) {
+        desktop.deinit();
         exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
     }
 }
@@ -229,6 +241,7 @@ fn memory_lock() void {
         "It could not lock its memory, so it could be swapped out exactly when memory runs " ++
             "out. See journalctl --user --unit poomd.",
     );
+    desktop.deinit();
     exit(.memory_unlocked, "could not lock its memory ({s}); refusing to run", .{
         @tagName(result),
     });
