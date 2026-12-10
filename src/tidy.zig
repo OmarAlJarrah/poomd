@@ -3,10 +3,11 @@
 //! reader. `zig fmt --check` runs beside it, as another step of `zig build test`.
 //!
 //! It runs from the repository's root, where build.zig points it, and reads the files there.
-//! It also checks that main.zig's test block imports every file, since Zig compiles the tests
-//! of the files it reaches, and a file left out would lose its tests without a word. Its second
-//! test holds each rule to a violation planted on purpose, in testdata/tidy-planted.zig or, for
-//! the two that file does not hold, in the test itself.
+//! Zig compiles only what a build reaches, so tidy also checks that main.zig's test block imports
+//! every file, or a file left out would lose its tests without a word, and that code names every
+//! function, or one nothing names would never even be type-checked. Its second test holds each
+//! rule to a violation planted on purpose, in testdata/tidy-planted.zig or, for the two that file
+//! does not hold, in the test itself.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -41,6 +42,9 @@ const assertion_marker = "assert" ++ "(";
 
 /// The file that breaks tidy's rules on purpose, but for the two plants the test adds itself.
 const plant_path = "testdata/tidy-planted.zig";
+/// The functions that no code names, since what runs them calls them: the program's entry point,
+/// and the build runner's.
+const functions_called_unnamed = [_][]const u8{ "main", "build" };
 /// Ends each planted line, before the name of the finding that the line must draw.
 const plant_marker = "draws: ";
 const findings_max = 16;
@@ -58,6 +62,7 @@ const Rule = enum {
     function_name,
     function_lines,
     function_end,
+    function_called,
     assertion_density,
 
     fn text(rule: Rule) []const u8 {
@@ -72,6 +77,7 @@ const Rule = enum {
             .function_name => "function names are snake_case, or TitleCase ending in Type",
             .function_lines => "functions have 70 lines at most",
             .function_end => "tidy finds no end to this function: its brace is not at its indent",
+            .function_called => "no code names this function, so Zig never compiles it",
             .assertion_density => "two assertions a function on average, across production code",
         };
     }
@@ -111,14 +117,28 @@ const Totals = struct {
     problems: u32,
     /// Where the findings are kept instead of printed, for the test of the plants.
     findings: ?*Findings,
+    /// Every name that code says, outside comments and literals, with how often it says it.
+    names: std.StringHashMapUnmanaged(u32),
+    /// Every function with a body, and how many share each name, looked up in `names` once
+    /// every file is read.
+    declarations: std.ArrayList(Declaration),
+    declarations_named: std.StringHashMapUnmanaged(u32),
+    /// Owns what outlives a file's text: the names, and the declarations' paths.
+    arena: std.mem.Allocator,
 
-    const empty = Totals{
-        .files = 0,
-        .functions = 0,
-        .assertions = 0,
-        .problems = 0,
-        .findings = null,
-    };
+    fn init(arena: std.mem.Allocator) Totals {
+        return .{
+            .files = 0,
+            .functions = 0,
+            .assertions = 0,
+            .problems = 0,
+            .findings = null,
+            .names = .empty,
+            .declarations = .empty,
+            .declarations_named = .empty,
+            .arena = arena,
+        };
+    }
 
     /// Counts a problem, and keeps it when the findings are kept: false when they are not, and
     /// the caller prints it.
@@ -129,6 +149,98 @@ const Totals = struct {
         const findings = totals.findings orelse return false;
         findings.add(finding);
         return true;
+    }
+
+    /// Counts the names that a line says in code.
+    fn names_add(totals: *Totals, trimmed: []const u8) !void {
+        var names = LineNames.init(trimmed);
+        for (0..trimmed.len + 1) |_| {
+            const name = names.next() orelse break;
+            try name_count(&totals.names, totals.arena, name);
+        } else unreachable; // Each name takes one character at least.
+    }
+
+    fn declaration_add(
+        totals: *Totals,
+        path: Path,
+        line_number: u32,
+        name: []const u8,
+        exported: bool,
+    ) !void {
+        assert(line_number > 0);
+        assert(name.len > 0);
+        try totals.declarations.append(totals.arena, .{
+            .path = .{ .directory = path.directory, .name = try totals.arena.dupe(u8, path.name) },
+            .line_number = line_number,
+            .name = try totals.arena.dupe(u8, name),
+            .exported = exported,
+        });
+        try name_count(&totals.declarations_named, totals.arena, name);
+    }
+
+    fn name_count(
+        counts: *std.StringHashMapUnmanaged(u32),
+        arena: std.mem.Allocator,
+        name: []const u8,
+    ) !void {
+        assert(name.len > 0);
+        const entry = try counts.getOrPut(arena, name);
+        if (entry.found_existing) {
+            entry.value_ptr.* += 1;
+        } else {
+            entry.key_ptr.* = try arena.dupe(u8, name); // The line's text is freed with its file.
+            entry.value_ptr.* = 1;
+        }
+    }
+};
+
+/// A function's declaration, kept until every file is read.
+const Declaration = struct {
+    path: Path,
+    line_number: u32,
+    name: []const u8,
+    /// Zig compiles an exported function whether or not code names it.
+    exported: bool,
+};
+
+/// The names a line says in code, one by one: before its comment, and outside string and
+/// character literals, so that a name in a comment or a message calls nothing.
+const LineNames = struct {
+    line: []const u8,
+    index: usize,
+
+    fn init(trimmed: []const u8) LineNames {
+        // A line of a multiline string literal is all string.
+        const string = std.mem.startsWith(u8, trimmed, "\\\\");
+        return .{ .line = trimmed, .index = if (string) trimmed.len else 0 };
+    }
+
+    fn next(names: *LineNames) ?[]const u8 {
+        const line = names.line;
+        for (0..line.len + 1) |_| {
+            if (names.index >= line.len) return null;
+            const start = names.index;
+            const character = line[start];
+            if (character == '"' or character == '\'') {
+                names.index = literal_end(line, start);
+                continue;
+            }
+            if (std.mem.startsWith(u8, line[start..], "//")) {
+                names.index = line.len;
+                return null;
+            }
+            var end = start;
+            while (end < line.len and name_character(line[end])) end += 1;
+            names.index = @max(end, start + 1);
+            assert(names.index > start);
+            // A run that starts with a digit is a number, as 0x1F or 1_000.
+            if (std.ascii.isAlphabetic(character) or character == '_') return line[start..end];
+        }
+        unreachable; // Each pass moves on by a character at least.
+    }
+
+    fn name_character(character: u8) bool {
+        return std.ascii.isAlphanumeric(character) or character == '_';
     }
 };
 
@@ -181,6 +293,10 @@ const Functions = struct {
         if (function_starts(trimmed)) {
             const name = function_name(trimmed);
             if (!function_name_valid(name)) path_report(path, line_number, .function_name, totals);
+            if (name.len > 0) {
+                const exported = function_exported(trimmed);
+                try totals.declaration_add(path, line_number, name, exported);
+            }
             if (function_ends_on_its_line(trimmed)) return;
             if (functions.count == functions_open_max) return error.FunctionsTooDeep;
             functions.open[functions.count] = .{
@@ -210,7 +326,9 @@ const Functions = struct {
 test "tidy: TigerStyle's mechanical rules hold" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    var totals = Totals.empty;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var totals = Totals.init(arena.allocator());
 
     const root = std.Io.Dir.cwd();
     try file_check(io, gpa, root, .{ .directory = "", .name = "build.zig" }, &totals);
@@ -231,6 +349,7 @@ test "tidy: TigerStyle's mechanical rules hold" {
     } else return error.TooManyFiles;
 
     density_check(&totals);
+    function_called_check(&totals);
     assert(totals.files > 1);
     try std.testing.expectEqual(0, totals.problems);
 }
@@ -249,13 +368,16 @@ test "tidy: each rule draws the finding planted for it, and no other" {
     const text = try std.mem.concat(gpa, u8, &.{ plants, "// \xff draws: file_utf8\n" });
     defer gpa.free(text);
 
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
     var found = Findings.empty;
-    var totals = Totals.empty;
+    var totals = Totals.init(arena.allocator());
     totals.findings = &found;
     const path = Path{ .directory = "testdata/", .name = std.fs.path.basename(plant_path) };
     try text_check(path, text, &totals);
     try file_imported_check(gpa, "", path, &totals);
     density_check(&totals);
+    function_called_check(&totals);
 
     // The file as a whole draws three: its name has a hyphen, main.zig's text is empty here, and
     // its one long function holds one assertion where two are due.
@@ -309,6 +431,7 @@ fn text_check(path: Path, text: []const u8, totals: *Totals) !void {
         const line = lines.next() orelse break;
         line_number += 1;
         line_check(path, line_number, line, kind == .tidy, totals);
+        try totals.names_add(std.mem.trimStart(u8, line, " "));
         if (std.mem.startsWith(u8, line, "test ")) density_counted = false;
         if (density_counted) totals.assertions += assertions_count(line);
         try functions.line_track(path, line_number, line, density_counted, totals);
@@ -347,6 +470,28 @@ fn density_check(totals: *Totals) void {
     std.debug.print("tidy: {d} assertions for {d} functions, under {d} a function\n", .{
         totals.assertions, totals.functions, assertions_per_function_min,
     });
+}
+
+/// Zig compiles only the functions that code reaches, so one that no code names is never even
+/// type-checked. An exported function is compiled all the same, and exempt. A name counts in
+/// code alone, not in a comment or a literal. Names are matched by their text across the tree, so
+/// a function passes when code says its name for anything: another function, a field, a variable.
+/// A function named only by one that nothing calls passes until that one goes.
+fn function_called_check(totals: *Totals) void {
+    for (totals.declarations.items) |declaration| {
+        if (declaration.exported) continue;
+        const exempt = for (functions_called_unnamed) |name| {
+            if (std.mem.eql(u8, name, declaration.name)) break true;
+        } else false;
+        if (exempt) continue;
+        const declared = totals.declarations_named.get(declaration.name).?;
+        // Each declaration says its own name once, in code.
+        const said = totals.names.get(declaration.name).?;
+        assert(declared > 0);
+        assert(said >= declared);
+        if (said > declared) continue;
+        path_report(declaration.path, declaration.line_number, .function_called, totals);
+    }
 }
 
 const Path = struct {
@@ -413,6 +558,15 @@ fn function_starts(trimmed: []const u8) bool {
     return starts;
 }
 
+/// Whether a line that `function_starts` declares an exported function.
+fn function_exported(trimmed: []const u8) bool {
+    assert(function_starts(trimmed));
+    // Only qualifiers come before the first "fn ", so the name and parameters are not searched.
+    const qualifiers = trimmed[0 .. std.mem.indexOf(u8, trimmed, "fn ") orelse unreachable];
+    assert(qualifiers.len < trimmed.len);
+    return std.mem.indexOf(u8, qualifiers, "export ") != null;
+}
+
 /// A function's closing brace: alone, or with a comment after it.
 fn function_closes(trimmed: []const u8) bool {
     if (!std.mem.startsWith(u8, trimmed, "}")) return false;
@@ -475,29 +629,36 @@ fn comments_spaced(trimmed: []const u8) bool {
 fn comment_index(trimmed: []const u8) ?usize {
     // A line of a multiline string literal is all string.
     if (std.mem.startsWith(u8, trimmed, "\\\\")) return null;
-    var quote: ?u8 = null;
     var index: usize = 0;
-    for (0..trimmed.len) |_| {
-        if (index >= trimmed.len) break;
+    for (0..trimmed.len + 1) |_| {
+        if (index >= trimmed.len) return null;
         const character = trimmed[index];
-        index += 1;
-        if (quote) |quote_open| {
-            if (character == '\\') {
-                index += 1; // The escaped character, a quote included, ends nothing.
-            } else if (character == quote_open) {
-                quote = null;
-            }
-            continue;
+        if (character == '"' or character == '\'') {
+            index = literal_end(trimmed, index);
+        } else if (std.mem.startsWith(u8, trimmed[index..], "//")) {
+            return index;
+        } else {
+            index += 1;
         }
-        switch (character) {
-            '"', '\'' => quote = character,
-            '/' => if (index < trimmed.len) {
-                if (trimmed[index] == '/') return index - 1;
-            },
-            else => {},
+    } else unreachable; // Each pass moves on by a character at least.
+}
+
+/// Where the string or character literal that opens at `start` ends: past its closing quote, or
+/// at the end of the line when it has none.
+fn literal_end(line: []const u8, start: usize) usize {
+    const quote = line[start];
+    assert(quote == '"' or quote == '\'');
+    var index = start + 1;
+    for (0..line.len) |_| {
+        if (index >= line.len) return line.len;
+        if (line[index] == '\\') {
+            index += 2; // The escaped character, a quote included, ends nothing.
+        } else if (line[index] == quote) {
+            return index + 1;
+        } else {
+            index += 1;
         }
-    }
-    return null;
+    } else return line.len;
 }
 
 /// "// Text", "/// Text" and "//! Text", or the slashes alone on an empty comment line.
@@ -584,6 +745,49 @@ test comments_spaced {
     try std.testing.expect(!comments_spaced("///A doc comment."));
     try std.testing.expect(!comments_spaced("x += 1; //After code."));
     try std.testing.expect(!comments_spaced("f('\"'); //After a quote character."));
+}
+
+test LineNames {
+    const lines = [_][]const u8{
+        "const x = f(y.z, 0x1F); // Not w.",
+        "log.info(\"could not start {s}\", .{name}); // \"Quoted\" after.",
+        "if (c == '\"') g('\\'', @\"h i\");",
+        "\\\\a multiline string, fn x()",
+        "// fn only_a_comment()",
+    };
+    const said = [_][]const []const u8{
+        &.{ "const", "x", "f", "y", "z" },
+        &.{ "log", "info", "name" },
+        &.{ "if", "c", "g" },
+        &.{},
+        &.{},
+    };
+    for (lines, said) |line, names_expected| {
+        var names = LineNames.init(line);
+        for (names_expected) |name| try std.testing.expectEqualStrings(name, names.next().?);
+        try std.testing.expectEqual(null, names.next());
+    }
+}
+
+test function_called_check {
+    // Three functions that no other line names, each on a line of its own: the entry point and
+    // the exported function are compiled all the same, so only the third draws the finding.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var found = Findings.empty;
+    var totals = Totals.init(arena.allocator());
+    totals.findings = &found;
+    const text =
+        \\pub fn main() void {}
+        \\pub export fn exported() void {}
+        \\fn unnamed() void {}
+    ;
+    try text_check(.{ .directory = "", .name = "unnamed.zig" }, text, &totals);
+    function_called_check(&totals);
+    try std.testing.expectEqual(1, found.count);
+    const finding = Finding{ .line_number = 3, .rule = .function_called };
+    try std.testing.expectEqual(finding, found.list[0]);
 }
 
 test FileKind {
