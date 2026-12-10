@@ -15,7 +15,8 @@ description is not in `git blame`, so it does not replace the commit message.
 - **72 characters at most**, counting the ` (#N)` that a squash appends to the title, and to the
   subject of a branch's one commit. Count it at the number the pull request will get, one past
   `gh api 'repos/{owner}/{repo}/issues?state=all&per_page=1' --jq '.[0].number'`, and count
-  characters, not bytes: `printf '%s' "$subject (#N)" | wc -m`.
+  characters, not bytes: `printf '%s' "$subject (#N)" | LC_ALL=C.UTF-8 wc -m`. Plain `wc -m`
+  counts bytes in the C locale, as where no locale is set.
 - **Breaking changes** mark the type with `!` (`feat!:`, `fix!:`) and explain the break in the
   body. A break is what a user must act on: a setting renamed, removed or given a new meaning, an
   exit code, the state file's line format, a line of `poomd.service`.
