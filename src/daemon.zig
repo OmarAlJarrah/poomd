@@ -33,7 +33,11 @@ pub fn EffectsType(comptime Context: type) type {
         process_signal: fn (context: *Context, identity: Identity, signal: process.Signal) bool,
         /// Sends the question about a paused process. Returns the request, which a `notify_reply`
         /// event names later, or null when the question could not be sent.
-        question_send: fn (context: *Context, subject: *const Process) ?u64,
+        question_send: fn (
+            context: *Context,
+            subject: *const question.Subject,
+            memory: ?procfs.Memory,
+        ) ?u64,
         question_close: fn (context: *Context, notification_id: u32) void,
         monitor_open: fn (context: *Context) void,
     };
@@ -59,7 +63,7 @@ pub const Reading = struct {
 };
 
 pub const Pause = struct {
-    process: Process,
+    subject: question.Subject,
     /// The notification on screen, or 0 for none.
     notification_id: u32,
     /// The question on its way, or 0 for none.
@@ -151,7 +155,7 @@ pub fn DaemonType(
             var count: u32 = 0;
             for (daemon.pauses.slice()) |*pause| {
                 records[count] = .{ .paused = .{
-                    .process = pause.process,
+                    .process = pause.subject.process,
                     .notification_id = pause.notification_id,
                 } };
                 count += 1;
@@ -168,8 +172,8 @@ pub fn DaemonType(
         pub fn tick(daemon: *Daemon, events: []const Event, now_ms: u64) void {
             assert(daemon.episode_pause_count <= daemon.config.pauses_per_episode_max);
             for (events) |*event| daemon.event_apply(event, now_ms);
-            daemon.check(now_ms);
-            daemon.pauses_tend(now_ms);
+            const memory = daemon.check(now_ms);
+            daemon.pauses_tend(memory, now_ms);
             assert(daemon.episode_pause_count <= daemon.config.pauses_per_episode_max);
         }
 
@@ -193,12 +197,14 @@ pub fn DaemonType(
                         // act on.
                         daemon.state_dirty = true;
                         log.info("asked about {s} (PID {d}) in notification {d}", .{
-                            pause.process.name_slice(), pause.process.identity.pid, notification_id,
+                            pause.subject.process.name_slice(),
+                            pause.subject.process.identity.pid,
+                            notification_id,
                         });
                     } else {
                         pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                         log.info("the notification server refused the question about {s}", .{
-                            pause.process.name_slice(),
+                            pause.subject.process.name_slice(),
                         });
                     }
                 },
@@ -239,11 +245,11 @@ pub fn DaemonType(
         }
 
         /// Reads memory, scans when it is near low, and pauses the biggest growers when it is
-        /// low and falling.
-        fn check(daemon: *Daemon, now_ms: u64) void {
+        /// low and falling. Returns the memory reading for this check, or null if unreadable.
+        fn check(daemon: *Daemon, now_ms: u64) ?procfs.Memory {
             const memory = effects.memory_read(daemon.context) orelse {
                 log.info("could not read /proc/meminfo", .{});
-                return;
+                return null;
             };
             const free_bytes = memory.free_bytes();
             const assessment = policy.memory_assess(.{
@@ -259,24 +265,29 @@ pub fn DaemonType(
                 // Far from low: no scan, so no history for a later one to compare with.
                 daemon.window = null;
                 daemon.table_counts = .{ 0, 0 };
-                return;
+                return memory;
             }
 
             const current_index = daemon.scan();
             const window = if (daemon.window) |*window| window else {
                 daemon.window_start(current_index, free_bytes, now_ms);
-                return;
+                return memory;
             };
             assert(now_ms >= window.start_ms);
             window.free_bytes_peak = @max(window.free_bytes_peak, free_bytes);
             var paused_count: u32 = 0;
             if (assessment.low and assessment.falling) {
-                paused_count = daemon.growers_pause(current_index, now_ms);
+                paused_count = daemon.growers_pause(
+                    current_index,
+                    now_ms - window.start_ms,
+                    now_ms,
+                );
             }
             // After a pause, what the paused processes took is no longer a fall to act on.
             if (paused_count > 0 or now_ms - window.start_ms >= daemon.config.window_ms) {
                 daemon.window_start(current_index, free_bytes, now_ms);
             }
+            return memory;
         }
 
         /// RAM available at the next check, at the rate it fell since the last.
@@ -328,35 +339,43 @@ pub fn DaemonType(
 
         /// Pauses the biggest grower in the window, and with it every other that grew at least
         /// half as much, as far as the episode allows. Returns how many it paused.
-        fn growers_pause(daemon: *Daemon, current_index: u1, now_ms: u64) u32 {
+        fn growers_pause(daemon: *Daemon, current_index: u1, within_ms: u64, now_ms: u64) u32 {
             const episode_left = daemon.config.pauses_per_episode_max - daemon.episode_pause_count;
             if (episode_left == 0) return 0;
             assert(episode_left <= limits.pauses_max);
 
             var paused: [limits.pauses_max]Identity = undefined;
             for (daemon.pauses.slice(), 0..) |*pause, index| {
-                paused[index] = pause.process.identity;
+                paused[index] = pause.subject.process.identity;
             }
             const count = daemon.table_counts[current_index];
             const current = daemon.tables[current_index][0..count];
+            const sizes_start = daemon.sizes_bytes_start[current_index][0..count];
             var growers: [limits.pauses_max]u32 = undefined;
             const growers_count = policy.growers_find(.{
                 .processes = current,
-                .sizes_bytes_start = daemon.sizes_bytes_start[current_index][0..count],
+                .sizes_bytes_start = sizes_start,
                 .spared = daemon.spared.slice(),
                 .paused = paused[0..daemon.pauses.count],
                 .growth_bytes_min = daemon.config.growth_bytes_min,
             }, growers[0..episode_left]);
             var paused_count: u32 = 0;
             for (growers[0..growers_count]) |grower| {
-                const subject = &current[grower];
+                const entry = &current[grower];
                 if (daemon.pauses.full()) {
                     log.info("not pausing {s} (PID {d}): {d} processes are paused already", .{
-                        subject.name_slice(), subject.identity.pid, limits.pauses_max,
+                        entry.name_slice(), entry.identity.pid, limits.pauses_max,
                     });
                     break;
                 }
-                if (daemon.pause_add(subject, now_ms)) paused_count += 1;
+                assert(entry.size_bytes >= sizes_start[grower]);
+                const growth_bytes = entry.size_bytes - sizes_start[grower];
+                assert(growth_bytes >= daemon.config.growth_bytes_min);
+                const subject = question.Subject{
+                    .process = entry.*,
+                    .growth = .{ .bytes = growth_bytes, .within_ms = within_ms },
+                };
+                if (daemon.pause_add(&subject, now_ms)) paused_count += 1;
             }
             assert(paused_count <= episode_left);
             daemon.episode_pause_count += paused_count;
@@ -368,12 +387,13 @@ pub fn DaemonType(
             return paused_count;
         }
 
-        fn pause_add(daemon: *Daemon, subject: *const Process, now_ms: u64) bool {
-            assert(subject.identity.pid > 0);
+        fn pause_add(daemon: *Daemon, subject: *const question.Subject, now_ms: u64) bool {
+            const entry = &subject.process;
+            assert(entry.identity.pid > 0);
             assert(!daemon.pauses.full());
-            if (!effects.process_signal(daemon.context, subject.identity, .stop)) return false;
+            if (!effects.process_signal(daemon.context, entry.identity, .stop)) return false;
             daemon.pauses.push(.{
-                .process = subject.*,
+                .subject = subject.*,
                 .notification_id = 0,
                 .request = 0,
                 .ask_due_ms = now_ms,
@@ -381,9 +401,9 @@ pub fn DaemonType(
             });
             daemon.state_dirty = true;
             var size_buffer: [question.size_length_max]u8 = undefined;
-            const size = question.size_format(subject.size_bytes, &size_buffer);
+            const size = question.size_format(entry.size_bytes, &size_buffer);
             log.info("paused {s} (PID {d}, {s}), growing as memory ran low", .{
-                subject.name_slice(), subject.identity.pid, size,
+                entry.name_slice(), entry.identity.pid, size,
             });
             return true;
         }
@@ -391,7 +411,7 @@ pub fn DaemonType(
         /// Forgets the processes that are gone or that someone resumed, and asks about the rest
         /// when it is time. It walks backwards, since ending a pause moves the last one into its
         /// place.
-        fn pauses_tend(daemon: *Daemon, now_ms: u64) void {
+        fn pauses_tend(daemon: *Daemon, memory: ?procfs.Memory, now_ms: u64) void {
             var index = daemon.pauses.count;
             for (0..limits.pauses_max) |_| {
                 if (index == 0) break;
@@ -399,11 +419,11 @@ pub fn DaemonType(
                 // Ending a pause takes only this entry, or moves a later one into its place.
                 assert(index < daemon.pauses.count);
                 const pause = daemon.pauses.get(index);
-                const identity = pause.process.identity;
+                const identity = pause.subject.process.identity;
                 switch (effects.process_state(daemon.context, identity)) {
                     .gone => {
                         log.info("{s} (PID {d}) is gone", .{
-                            pause.process.name_slice(), identity.pid,
+                            pause.subject.process.name_slice(), identity.pid,
                         });
                         daemon.pause_end(index);
                         continue;
@@ -412,7 +432,7 @@ pub fn DaemonType(
                     .running => {
                         if (pause.stopped_seen) {
                             log.info("{s} (PID {d}) was resumed elsewhere; sparing it", .{
-                                pause.process.name_slice(), identity.pid,
+                                pause.subject.process.name_slice(), identity.pid,
                             });
                             daemon.spare(identity);
                             daemon.pause_end(index);
@@ -431,7 +451,7 @@ pub fn DaemonType(
                 if (daemon.config.answer_automatic) |answer| {
                     daemon.answer_apply(index, answer, now_ms);
                 } else {
-                    daemon.ask(index, now_ms);
+                    daemon.ask(index, memory, now_ms);
                 }
             }
             assert(index == 0);
@@ -442,8 +462,8 @@ pub fn DaemonType(
             const pause = daemon.pauses.get(index);
             // An answer comes from a notification on screen, or from the settings when none is.
             assert(pause.request == 0);
-            const identity = pause.process.identity;
-            const name = pause.process.name_slice();
+            const identity = pause.subject.process.identity;
+            const name = pause.subject.process.name_slice();
             switch (answer) {
                 .kill => {
                     if (!effects.process_signal(daemon.context, identity, .kill)) {
@@ -479,14 +499,16 @@ pub fn DaemonType(
         /// and is asked about again.
         fn signal_failed(daemon: *Daemon, index: u32, now_ms: u64) void {
             const pause = daemon.pauses.get(index);
-            const identity = pause.process.identity;
+            const identity = pause.subject.process.identity;
             if (effects.process_state(daemon.context, identity) == .gone) {
-                log.info("{s} (PID {d}) is gone", .{ pause.process.name_slice(), identity.pid });
+                log.info("{s} (PID {d}) is gone", .{
+                    pause.subject.process.name_slice(), identity.pid,
+                });
                 daemon.pause_end(index);
                 return;
             }
             log.info("could not signal {s} (PID {d}); asking again later", .{
-                pause.process.name_slice(), identity.pid,
+                pause.subject.process.name_slice(), identity.pid,
             });
             daemon.ask_later(index, now_ms);
             assert(daemon.pause_find_identity(identity) == index);
@@ -505,17 +527,17 @@ pub fn DaemonType(
             assert(pause.ask_due_ms > now_ms);
         }
 
-        fn ask(daemon: *Daemon, index: u32, now_ms: u64) void {
+        fn ask(daemon: *Daemon, index: u32, memory: ?procfs.Memory, now_ms: u64) void {
             const pause = daemon.pauses.get(index);
             assert(pause.notification_id == 0);
             assert(pause.request == 0);
-            if (effects.question_send(daemon.context, &pause.process)) |request| {
+            if (effects.question_send(daemon.context, &pause.subject, memory)) |request| {
                 assert(request > 0);
                 pause.request = request;
             } else {
                 pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                 log.info("could not ask about {s}; asking again later", .{
-                    pause.process.name_slice(),
+                    pause.subject.process.name_slice(),
                 });
             }
         }
@@ -527,7 +549,7 @@ pub fn DaemonType(
                 effects.question_close(daemon.context, pause.notification_id);
             }
             daemon.state_dirty = true;
-            assert(daemon.pause_find_identity(pause.process.identity) == null);
+            assert(daemon.pause_find_identity(pause.subject.process.identity) == null);
         }
 
         fn pause_restore(daemon: *Daemon, subject: *const Process, notification_id: u32) void {
@@ -551,7 +573,7 @@ pub fn DaemonType(
                         return;
                     }
                     daemon.pauses.push(.{
-                        .process = subject.*,
+                        .subject = .{ .process = subject.*, .growth = null },
                         .notification_id = 0,
                         .request = 0,
                         .ask_due_ms = 0,
@@ -602,7 +624,7 @@ pub fn DaemonType(
         fn pause_find_identity(daemon: *const Daemon, identity: Identity) ?u32 {
             assert(identity.pid > 0);
             for (daemon.pauses.slice(), 0..) |*pause, index| {
-                if (pause.process.identity.eql(identity)) return @intCast(index);
+                if (pause.subject.process.identity.eql(identity)) return @intCast(index);
             }
             return null;
         }

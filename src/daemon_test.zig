@@ -14,6 +14,7 @@ const Event = @import("event.zig").Event;
 const process = @import("linux/process.zig");
 const procfs = @import("linux/procfs.zig");
 const Process = @import("linux/process_scan.zig").Process;
+const question = @import("question.zig");
 const state_file = @import("state_file.zig");
 
 const mib = 1024 * 1024;
@@ -37,6 +38,7 @@ const config_test: Config = config: {
 
 const Simulation = struct {
     memory: procfs.Memory,
+    memory_unreadable: bool,
     processes: BoundedArrayType(Simulated, 8),
     /// Whether a stop stays on its way, the process still running, until `stops_deliver`.
     stops_delayed: bool,
@@ -47,6 +49,7 @@ const Simulation = struct {
     request_last: u64,
     closes: BoundedArrayType(u32, 16),
     signals: BoundedArrayType(Signaled, 16),
+    questions: BoundedArrayType(QuestionSent, 16),
 
     const Simulated = struct {
         process: Process,
@@ -56,6 +59,7 @@ const Simulation = struct {
     };
 
     const Signaled = struct { pid: i32, signal: process.Signal };
+    const QuestionSent = struct { subject: question.Subject, memory: ?procfs.Memory };
 
     const effects = EffectsType(Simulation){
         .memory_read = memory_read,
@@ -70,6 +74,7 @@ const Simulation = struct {
 
     const empty = Simulation{
         .memory = .{ .ram_bytes_total = 32 * gib, .ram_bytes_available = 0, .swap_bytes_free = 0 },
+        .memory_unreadable = false,
         .processes = .empty,
         .stops_delayed = false,
         .signals_fail = false,
@@ -77,6 +82,7 @@ const Simulation = struct {
         .request_last = 0,
         .closes = .empty,
         .signals = .empty,
+        .questions = .empty,
     };
 
     fn process_add(simulation: *Simulation, pid: i32, size_bytes: u64) void {
@@ -152,6 +158,7 @@ const Simulation = struct {
     }
 
     fn memory_read(simulation: *Simulation) ?procfs.Memory {
+        if (simulation.memory_unreadable) return null;
         return simulation.memory;
     }
 
@@ -202,8 +209,13 @@ const Simulation = struct {
         return true;
     }
 
-    fn question_send(simulation: *Simulation, subject: *const Process) ?u64 {
-        assert(subject.identity.pid > 0);
+    fn question_send(
+        simulation: *Simulation,
+        subject: *const question.Subject,
+        memory: ?procfs.Memory,
+    ) ?u64 {
+        assert(subject.process.identity.pid > 0);
+        simulation.questions.push(.{ .subject = subject.*, .memory = memory });
         simulation.request_last += 1;
         return simulation.request_last;
     }
@@ -466,7 +478,8 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
     try testing.expect(simulation.closed(9)); // The previous run's notification.
     try testing.expect(simulation.closed(12)); // Closed even though the paused process exited.
     try testing.expectEqual(1, daemon.pauses.count);
-    try testing.expect(daemon.pauses.get(0).process.identity.eql(simulation.identity_of(100)));
+    const restored_identity = daemon.pauses.get(0).subject.process.identity;
+    try testing.expect(restored_identity.eql(simulation.identity_of(100)));
     try testing.expectEqual(2, daemon.spared.count); // 102, which runs, and 50.
 
     // The adopted pause is asked about at once, and what was restored is written back.
