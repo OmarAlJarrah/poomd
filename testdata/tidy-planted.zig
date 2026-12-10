@@ -8,6 +8,8 @@
 // Planted on purpose: a TODO marker. draws: debt
 const planted_allocation = std.heap.page_allocator; // draws: allocation
 const planted_comment = 1; //draws: comment_spaced
+// The plants are named here, so that only the one left unnamed draws function_called.
+const planted_uses = .{ plantedName, planted_long, planted_unclosed };
 
 fn plantedName() void { // draws: function_name
     return;
@@ -83,6 +85,10 @@ fn planted_long() void { // draws: function_lines
     _ = 0;
     _ = 0;
     _ = 0;
+}
+
+fn planted_unnamed() void { // draws: function_called
+    return;
 }
 
 // Last, since a function that does not end takes in every line after it.

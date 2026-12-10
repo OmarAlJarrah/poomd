@@ -136,6 +136,9 @@ file under `src/` (new files are picked up automatically):
   `*_test.zig`; build.zig and the tests check with `expect`, not `assert`. Add assertions where
   there is an invariant, never to meet the count.
 - `main.zig`'s test block imports every file, or Zig would compile none of its tests.
+- Code names every function that has a body, outside comments and literals, or Zig would never
+  compile it. `main` and `build`, which what runs them calls, are exempt. Names are matched
+  across the tree, so a name two functions share passes when either is named.
 - Function and file names are `snake_case`; a function that returns a type is TitleCase ending
   in `Type`.
 - Comments have a space after the slashes, after code too. Tidy finds a comment as the compiler
@@ -212,7 +215,8 @@ rests on one of those.
   plants are the standing form of this.
 - **A check that runs is not a check that reaches.** Zig analyzes only the code a build reaches,
   so a function nothing calls is not even type-checked, and a file `main.zig` does not import
-  loses its tests. Show that a check meets the input it exists for before you claim what it
+  loses its tests. Tidy finds a function that no code names, but not one named only by code that
+  nothing reaches. Show that a check meets the input it exists for before you claim what it
   covers.
 - **Scope a result narrowly, a defect widely.** A planted defect proves something about the site
   it was planted at: name the site. A defect belongs to its mechanism: sweep every site of it. A
