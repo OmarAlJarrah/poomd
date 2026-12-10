@@ -551,7 +551,8 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
     };
     daemon.restore(&records);
     try testing.expect(simulation.closed(9)); // The previous run's notification.
-    try testing.expect(simulation.closed(12)); // Closed even though the paused process exited.
+    // Not closed: the process exited, and the ID may be another application's by now.
+    try testing.expect(!simulation.closed(12));
     try testing.expectEqual(1, daemon.pauses.count);
     try testing.expect(daemon.pauses.get(0).process.identity.eql(simulation.identity_of(100)));
     try testing.expectEqual(2, daemon.spared.count); // 102, which runs, and 50.
