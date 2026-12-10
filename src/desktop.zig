@@ -52,14 +52,17 @@ comptime {
     }
 }
 
-/// The question's buttons, keyed by the answers' names.
-const actions = actions: {
-    var result: [question.choices.len]notifications.Action = undefined;
-    for (question.choices, &result) |choice, *action| {
+/// The question's buttons, keyed by the answers' names, for one process and for a group.
+const actions_single = actions_from(&question.choices_single);
+const actions_group = actions_from(&question.choices_group);
+
+fn actions_from(comptime choices: []const question.Choice) [choices.len]notifications.Action {
+    var result: [choices.len]notifications.Action = undefined;
+    for (choices, &result) |choice, *action| {
         action.* = .{ .key = @tagName(choice.answer), .label = choice.label };
     }
-    break :actions result;
-};
+    return result;
+}
 
 /// Where the user manager keeps a slice of the user's: the format's text, twice the 10 digits
 /// of the largest uid, and the longest slice.
@@ -71,7 +74,8 @@ const cgroup_length_max = cgroup_length_max: {
 };
 
 comptime {
-    assert(actions.len <= notifications.actions_max);
+    assert(actions_single.len <= notifications.actions_max);
+    assert(actions_group.len <= notifications.actions_max);
     assert(std.math.maxInt(linux.uid_t) == 4294967295); // 10 digits, as cgroup_length_max assumes.
 }
 
@@ -217,19 +221,28 @@ pub const Desktop = struct {
 
     fn question_send(
         desktop: *Desktop,
-        subject: *const question.Subject,
+        subjects: []const question.Subject,
         memory: ?procfs.Memory,
+        replaces_id: u32,
     ) ?u64 {
-        assert(subject.process.identity.pid != desktop.filter.pid_own);
-        assert(subject.process.name_length > 0);
-        const text = question.text_write(subject, memory, &desktop.question_buffers);
+        assert(subjects.len > 0);
+        assert(subjects.len <= question.members_max);
+        for (subjects) |*subject| {
+            assert(subject.process.identity.pid != desktop.filter.pid_own);
+            assert(subject.process.name_length > 0);
+        }
+        const text = question.text_write(subjects, memory, &desktop.question_buffers);
+        const menu: []const notifications.Action = if (subjects.len == 1)
+            &actions_single
+        else
+            &actions_group;
         const notification = notifications.Notification{
             .application = "poomd",
-            .replaces_id = 0,
+            .replaces_id = replaces_id,
             .icon = "dialog-warning",
             .summary = text.summary,
             .body = text.body,
-            .actions = &actions,
+            .actions = menu,
             .urgency = .critical,
             .expire_timeout_ms = 0,
         };

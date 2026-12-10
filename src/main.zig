@@ -54,6 +54,7 @@ const Desktop = @import("desktop.zig").Desktop;
 const log = @import("log.zig");
 const notifications = @import("dbus/notifications.zig");
 const process = @import("linux/process.zig");
+const question = @import("question.zig");
 const state_file = @import("state_file.zig");
 
 /// No segfault handler, and so none of the 256 KiB signal stack it runs on: poomd locks all of
@@ -83,7 +84,7 @@ pub fn main() noreturn {
         const tick_ms = clock.monotonic_ms();
         daemon.tick(desktop.events.slice(), tick_ms);
         desktop.events.clear();
-        assert(daemon.pauses.count <= daemon.pauses.buffer.len);
+        assert(daemon.pauses_count() <= pauses_max);
         if (daemon.state_dirty) state_save();
         process.children_reap(children_reaped_max);
         switch (desktop.wait_until(tick_ms + config.interval_ms)) {
@@ -143,6 +144,7 @@ comptime {
         @compileError("poomd.service must say: " ++ restart_prevent_line);
     }
     assert(Daemon.records_max <= state_file.records_max);
+    assert(pauses_max <= question.members_max);
     assert(notifications.pending_max >= 2 * pauses_max);
     // Static buffers stay well below LimitMEMLOCK=8M, leaving room for code, libc and libsystemd.
     const static_bytes = @sizeOf(Desktop) + @sizeOf(Daemon) + @sizeOf(@TypeOf(records)) +
@@ -251,7 +253,7 @@ fn state_restore() void {
     const count = state_file.load(state_path, &records);
     assert(count <= records.len);
     daemon.restore(records[0..count]);
-    assert(daemon.pauses.count + daemon.spared.count <= count); // Restored only what was there.
+    assert(daemon.pauses_count() + daemon.spared.count <= count); // Restored only what was there.
 }
 
 fn state_save() void {
