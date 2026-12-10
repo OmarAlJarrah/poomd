@@ -113,9 +113,12 @@ Every change keeps these; each is there for a reason in the README.
   are sent asynchronously.
 - **Identity, not PID.** A process is its PID and start time. Signals go through a pidfd, after
   the start time is checked, so a reused PID is never signalled.
-- **Only the server answers.** The bus delivers ActionInvoked and NotificationClosed only from
-  the owner of `org.freedesktop.Notifications`: the match rules name it as the sender. Without
-  that, any client of the bus, a sandboxed one included, could press a button.
+- **Only the server answers.** poomd takes ActionInvoked and NotificationClosed only from the
+  owner of `org.freedesktop.Notifications`, and NameOwnerChanged only from the bus itself: each
+  callback checks the sender, which the bus stamps on every message. The match rules alone do
+  not: the bus delivers a signal sent to poomd alone whatever they say. Without the check, any
+  client of the bus, a sandboxed one included, could press a button, or name another owner and
+  have every answer ignored.
 - **Names are input.** A process names itself, with any bytes, and its command line, working
   directory and unit name are input too. `process_scan.text_sanitize` (and `name_sanitize`)
   makes each valid, printable UTF-8 where it is read, from /proc or from the state file, and the
@@ -285,7 +288,10 @@ freezes until the kernel's OOM killer acts.
    Verify the server logs a follow-up Notify without actions after the press and close. With
    `none 0 0`, a client that does not own the name, `busctl --address=... emit
    /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us 1 quit`, must
-   leave the grower paused (state `T` in `/proc/PID/stat`). For watch-only mode, run with
+   leave the grower paused (state `T` in `/proc/PID/stat`), broadcast and sent to poomd alone
+   with `--destination=`, poomd's unique name from `busctl --address=... list --unique`. So must
+   a NameOwnerChanged that names another owner, sent to poomd alone before it asks: with `quit 0
+   3000`, the server's own press must still quit. For watch-only mode, run with
    `POOMD_WATCH_ONLY=1` and verify the grower is reported once and grows to its cap without ever
    entering state `T`.
 8. For `poomd status`, run it during a paused-grower run (exit 0) and after stopping poomd
