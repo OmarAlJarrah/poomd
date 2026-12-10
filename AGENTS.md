@@ -120,8 +120,8 @@ Every change keeps these; each is there for a reason in the README.
   client of the bus, a sandboxed one included, could press a button, or name another owner and
   have every answer ignored.
 - **Names are input.** A process names itself, with any bytes. `process_scan.name_sanitize`
-  makes a name valid, printable UTF-8 where it is read, from /proc or from the state file, and
-  the notification's body escapes it as markup.
+  makes a name valid, printable UTF-8 that shows as something where it is read, from /proc or
+  from the state file, and the notification's body escapes it as markup.
 
 ## Style: TigerStyle
 

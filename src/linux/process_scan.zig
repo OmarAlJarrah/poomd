@@ -125,7 +125,28 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
         index += 1;
     }
     assert(index == raw.len);
+    // Spaces alone, of any width, would show as no name at all.
+    if (name_sanitize_blank(name[0..raw.len])) @memset(name[0..raw.len], '?');
     return @intCast(raw.len);
+}
+
+/// Whether a name of valid UTF-8 has only characters that print as space. Spaces among others
+/// stay, as in "Web Content".
+fn name_sanitize_blank(name: []const u8) bool {
+    assert(name.len > 0);
+    assert(name.len <= name_length_max);
+    var iterator = std.unicode.Utf8View.initUnchecked(name).iterator();
+    for (0..name.len) |_| {
+        const codepoint = iterator.nextCodepoint() orelse return true;
+        switch (codepoint) {
+            // Space, no-break spaces, the spaces of set widths, braille blank, ideographic space.
+            ' ', 0x00A0, 0x2000...0x200A, 0x202F, 0x205F, 0x2800, 0x3000 => {},
+            else => return false,
+        }
+    }
+    // A character takes a byte at least, so the name's length bounds them.
+    assert(iterator.nextCodepoint() == null);
+    return true;
 }
 
 /// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal. It
@@ -308,7 +329,7 @@ test cgroup_admitted {
 
 test name_sanitize {
     // Names that are fine stay as they are; the rest keep their length, with '?' for each byte
-    // that is not valid, printable UTF-8.
+    // that is not valid, printable UTF-8, or for every byte of a name of spaces alone.
     const cases = [_]struct { raw: []const u8, name: []const u8 }{
         .{ .raw = "Isolated Web Co", .name = "Isolated Web Co" },
         .{ .raw = "\xd0\xbf\xd0\xb0", .name = "\xd0\xbf\xd0\xb0" }, // Two Cyrillic letters.
@@ -335,6 +356,14 @@ test name_sanitize {
         .{ .raw = "\xe1\x9e\xb3\xe1\x9e\xb4", .name = "\xe1\x9e\xb3???" }, // Khmer: not, then.
         .{ .raw = "\xe1\xa0\x8b\xe1\xa0\x90", .name = "???\xe1\xa0\x90" }, // Selector, digit.
         .{ .raw = "\xef\xbf\xb0\xf3\xa0\x84\x80", .name = "???????" }, // Kept, selector 17.
+        // Spaces alone print as nothing, of any width; among other characters, they stay.
+        .{ .raw = "               ", .name = "???????????????" },
+        .{
+            .raw = "\xe3\x80\x80\xe3\x80\x80\xe3\x80\x80\xe3\x80\x80\xe3\x80\x80",
+            .name = "???????????????",
+        },
+        .{ .raw = "\xe2\xa0\x80\xc2\xa0 ", .name = "??????" }, // Braille blank, no-break space.
+        .{ .raw = " \xc2\xa0x", .name = " \xc2\xa0x" },
         .{ .raw = "a\nb\x7f", .name = "a?b?" },
         .{ .raw = "\xff\xfe", .name = "??" },
         .{ .raw = "", .name = "?" },
