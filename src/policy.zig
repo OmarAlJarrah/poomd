@@ -211,6 +211,37 @@ fn grower_biggest(search: GrowerSearch, chosen: []const u32, growth_bytes_min: u
     return grower;
 }
 
+/// Splits the growers of one check into groups of one name each, keeping the biggest first.
+pub fn groups_split(
+    processes: []const Process,
+    growers: []const u32,
+    group_of_grower: []u32,
+) u32 {
+    assert(group_of_grower.len >= growers.len);
+
+    var group_count: u32 = 0;
+    for (growers, 0..) |grower, index| {
+        assert(grower < processes.len);
+        const name = processes[grower].name_slice();
+        var group_found: ?u32 = null;
+        for (growers[0..index], 0..) |earlier, earlier_index| {
+            if (std.mem.eql(u8, processes[earlier].name_slice(), name)) {
+                group_found = group_of_grower[earlier_index];
+                break;
+            }
+        }
+        if (group_found) |group| {
+            group_of_grower[index] = group;
+        } else {
+            group_of_grower[index] = group_count;
+            group_count += 1;
+        }
+    }
+    assert(group_count <= growers.len);
+    for (group_of_grower[0..growers.len]) |group| assert(group < group_count);
+    return group_count;
+}
+
 fn growth_bytes_of(search: GrowerSearch, index: u32) u64 {
     return search.processes[index].size_bytes -| search.sizes_bytes_start[index];
 }
@@ -242,15 +273,40 @@ const mib = 1024 * 1024;
 const gib = 1024 * mib;
 
 fn process_test(pid: i32, start_ticks: u64, size_bytes: u64) Process {
+    return process_named_test(pid, start_ticks, size_bytes, "test");
+}
+
+fn process_named_test(pid: i32, start_ticks: u64, size_bytes: u64, name: []const u8) Process {
     assert(pid > 0);
+    assert(name.len <= name_length_max);
     var entry = Process{
         .identity = .{ .pid = pid, .start_ticks = start_ticks },
         .size_bytes = size_bytes,
-        .name_length = 4,
+        .name_length = @intCast(name.len),
         .name = @splat(0),
     };
-    @memcpy(entry.name[0..4], "test");
+    @memcpy(entry.name[0..name.len], name);
     return entry;
+}
+
+test groups_split {
+    // Growers of the same name share a group in biggest-first order; different names separate.
+    const processes = [_]Process{
+        process_named_test(1, 1, 1 * gib, "node"),
+        process_named_test(2, 1, 2 * gib, "cc1plus"),
+        process_named_test(3, 1, 3 * gib, "node"),
+        process_named_test(4, 1, 4 * gib, "python3"),
+        process_named_test(5, 1, 5 * gib, "cc1plus"),
+    };
+    const growers = [_]u32{ 4, 2, 1, 3, 0 };
+    var groups: [5]u32 = undefined;
+    try testing.expectEqual(3, groups_split(&processes, &growers, &groups));
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 0, 2, 1 }, &groups);
+
+    // Empty growers yields zero groups; a single grower yields one group.
+    try testing.expectEqual(0, groups_split(&processes, &.{}, &groups));
+    try testing.expectEqual(1, groups_split(&processes, &.{2}, groups[0..1]));
+    try testing.expectEqual(0, groups[0]);
 }
 
 test growers_find {
