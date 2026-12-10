@@ -74,6 +74,9 @@ pub const pending_max = 32;
 const owner_length_max = 255;
 
 const destination = "org.freedesktop.Notifications";
+/// The bus's own name, which no client can own: it sends NameOwnerChanged, and answers with
+/// errors for a call that no server took.
+const bus_name = "org.freedesktop.DBus";
 const object_path = "/org/freedesktop/Notifications";
 const interface = "org.freedesktop.Notifications";
 
@@ -88,7 +91,7 @@ const match_closed = "type='signal',sender='" ++ destination ++ "',interface='" 
     "',path='" ++ object_path ++ "',member='NotificationClosed'";
 /// The bus itself sends this, under its own name, when the notification server starts or stops;
 /// another client can send poomd one too.
-const match_owner = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus'," ++
+const match_owner = "type='signal',sender='" ++ bus_name ++ "',path='/org/freedesktop/DBus'," ++
     "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ destination ++ "'";
 
 comptime {
@@ -209,15 +212,14 @@ pub const Client = struct {
         if (change_read) |change| {
             client.owner_set(change.owner_new);
         } else {
-            // Only a bus that breaks the protocol sends a change poomd cannot read. Until the
-            // next change, no press counts, rather than one from a server poomd cannot name;
-            // asking the server again would block the loop, as server_check waits for a reply.
+            // Only a bus that breaks the protocol sends a change poomd cannot read. No press
+            // counts until the next change, or the reply to a call sent since, names the owner.
             client.owner_known = false;
         }
     }
 
-    /// An owner's name longer than the bus allows leaves the owner unknown, when every reply
-    /// counts as the owner's: one ignored for good would leave its question unasked.
+    /// An owner's name longer than the bus allows leaves the owner unknown, as an unread change
+    /// does.
     fn owner_set(client: *Client, owner: []const u8) void {
         client.owner_known = owner.len <= owner_length_max;
         if (!client.owner_known) return;
@@ -226,12 +228,26 @@ pub const Client = struct {
         assert(client.owner_length == owner.len);
     }
 
-    /// Whether the server that has the name sent a reply. The bus delivers to poomd only the
-    /// replies to its own calls, from the connections it called. With the owner unknown, every
-    /// reply counts as the owner's: one ignored for good would leave its question unasked.
-    fn reply_from_owner(client: *const Client, message: ?*Message) bool {
-        if (!client.owner_known) return true;
-        return sender_is(message orelse return false, client.owner_buffer[0..client.owner_length]);
+    /// Whether the server that has the name sent the reply to call `request`. The bus delivers
+    /// to poomd only the replies to its own calls, from the connections it called.
+    ///
+    /// With the owner unknown, after a change poomd could not read, a call sent since went to
+    /// the name's owner, and the bus delivers a later change before the reply, as it sends it
+    /// first: the reply's server is the owner, which the client learns from it. A call sent
+    /// before may have gone to a server that has left the name, and the bus itself answers with
+    /// errors for a call that no server took.
+    fn reply_from_owner(client: *Client, request: u64, message: ?*Message) bool {
+        assert(request > 0);
+        assert(request <= client.request_last);
+        const reply = message orelse return false;
+        if (client.owner_known) {
+            return sender_is(reply, client.owner_buffer[0..client.owner_length]);
+        }
+        if (request <= client.owner_left_request_max) return false;
+        if (sender_is(reply, bus_name)) return false;
+        const sender = sd_bus.sd_bus_message_get_sender(reply) orelse return false;
+        client.owner_set(std.mem.span(sender));
+        return client.owner_known;
     }
 
     /// Whether the server that has the name sent a signal; false with the owner unknown, so
@@ -307,7 +323,7 @@ pub const Client = struct {
             return .{
                 .request = removed.request,
                 .notification_id = notification_id,
-                .from_owner = client.reply_from_owner(message),
+                .from_owner = client.reply_from_owner(removed.request, message),
             };
         }
         return null;
@@ -518,7 +534,7 @@ pub fn closed_read(message: *Message) ?u32 {
 
 /// Whether the bus itself sent a signal: it sends under its own name, which no client can own.
 pub fn signal_from_bus(message: *Message) bool {
-    return sender_is(message, "org.freedesktop.DBus");
+    return sender_is(message, bus_name);
 }
 
 /// Whether `name` sent the message. The bus stamps every message's sender, so that a client can
