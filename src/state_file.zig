@@ -35,17 +35,32 @@ pub const LoadResult = struct {
     status: LoadStatus,
     count: u32,
     malformed: u32,
+    extra: u32,
 };
 
 /// The most records a file holds.
 pub const records_max = 128;
 
+const pid_digits_max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(linux.pid_t)}).len;
+const u32_digits_max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(u32)}).len;
+const u64_digits_max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(u64)}).len;
+const mode_length_max = length: {
+    var max: usize = 0;
+    for (std.enums.values(Mode)) |mode| {
+        max = @max(max, @tagName(mode).len);
+    }
+    break :length max;
+};
+
 /// The longest line of each kind: the keyword, the numbers at their widest, the spaces between,
 /// the name or mode, and the newline.
-const daemon_line_length_max = "daemon".len + 10 + 20 + "watch".len + 4;
-const paused_line_length_max = "paused".len + 10 + 20 + 20 + 10 + name_length_max + 6;
-const quitting_line_length_max = "quitting".len + 10 + 20 + 20 + 20 + name_length_max + 6;
-const spared_line_length_max = "spared".len + 10 + 20 + 20 + name_length_max + 5;
+const daemon_line_length_max = "daemon".len + pid_digits_max + u64_digits_max + mode_length_max + 4;
+const paused_line_length_max = "paused".len + pid_digits_max + 2 * u64_digits_max +
+    u32_digits_max + name_length_max + 6;
+const quitting_line_length_max = "quitting".len + pid_digits_max + 3 * u64_digits_max +
+    name_length_max + 6;
+const spared_line_length_max = "spared".len + pid_digits_max + 2 * u64_digits_max +
+    name_length_max + 5;
 const line_length_max: u32 = @max(
     daemon_line_length_max,
     @max(paused_line_length_max, @max(quitting_line_length_max, spared_line_length_max)),
@@ -53,6 +68,13 @@ const line_length_max: u32 = @max(
 const text_length_max = records_max * line_length_max;
 
 var text_buffer: [text_length_max + 1]u8 = undefined;
+
+comptime {
+    assert(pid_digits_max == 10);
+    assert(u32_digits_max == 10);
+    assert(u64_digits_max == 20);
+    assert(mode_length_max > 0);
+}
 
 /// Writes the records to a new file beside `path`, then renames it over `path`, so that a
 /// reader sees the old file or the new one, never a part of one.
@@ -74,18 +96,23 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
 }
 
 /// Reads the file's records into `records` without logging, reporting whether the file was
-/// missing or unreadable and how many malformed lines were skipped.
+/// missing or unreadable and how many malformed or extra lines were skipped.
 pub fn load_detailed(path: [:0]const u8, records: []Record) LoadResult {
     assert(records.len > 0);
     assert(records.len <= records_max);
 
     const text = switch (procfs.file_read_result(path, &text_buffer)) {
         .ok => |text| text,
-        .missing => return .{ .status = .missing, .count = 0, .malformed = 0 },
-        .failed => return .{ .status = .failed, .count = 0, .malformed = 0 },
+        .missing => return .{ .status = .missing, .count = 0, .malformed = 0, .extra = 0 },
+        .failed => return .{ .status = .failed, .count = 0, .malformed = 0, .extra = 0 },
     };
     const decoded = records_decode_counted(text, records);
-    return .{ .status = .ok, .count = decoded.count, .malformed = decoded.malformed };
+    return .{
+        .status = .ok,
+        .count = decoded.count,
+        .malformed = decoded.malformed,
+        .extra = decoded.extra,
+    };
 }
 
 /// Reads the file's records into `records`; returns how many, 0 when there is no file or it
@@ -102,6 +129,9 @@ pub fn load(path: [:0]const u8, records: []Record) u32 {
             if (result.malformed > 0) {
                 log.info("ignored {d} malformed line(s) in {s}", .{ result.malformed, path });
             }
+            if (result.extra > 0) {
+                log.info("ignored {d} extra record(s) in {s}", .{ result.extra, path });
+            }
             return result.count;
         },
     }
@@ -110,13 +140,16 @@ pub fn load(path: [:0]const u8, records: []Record) u32 {
 fn records_decode_counted(
     text: []const u8,
     records: []Record,
-) struct { count: u32, malformed: u32 } {
+) struct { count: u32, malformed: u32, extra: u32 } {
     assert(records.len > 0);
     assert(records.len <= records_max);
+    assert(text.len <= std.math.maxInt(u32));
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     var count: u32 = 0;
     var malformed: u32 = 0;
+    var extra: u32 = 0;
+    var daemon_seen = false;
     for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
         if (line.len == 0) continue;
@@ -124,12 +157,23 @@ fn records_decode_counted(
             malformed += 1;
             continue;
         };
-        if (count == records.len) continue;
+        if (record == .daemon) {
+            if (daemon_seen) {
+                malformed += 1;
+                continue;
+            }
+            daemon_seen = true;
+        }
+        if (count == records.len) {
+            extra += 1;
+            continue;
+        }
         records[count] = record;
         count += 1;
     } else unreachable; // splitScalar yields at most text.len + 1 items before null.
     assert(count <= records.len);
-    return .{ .count = count, .malformed = malformed };
+    if (extra > 0) assert(count == records.len);
+    return .{ .count = count, .malformed = malformed, .extra = extra };
 }
 
 pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
@@ -401,8 +445,53 @@ test "records_decode_counted: empty, blank and malformed lines do not hide valid
     const decoded = records_decode_counted(text, &records);
     try testing.expectEqual(1, decoded.count);
     try testing.expectEqual(2, decoded.malformed);
+    try testing.expectEqual(0, decoded.extra);
     try testing.expectEqual(42, records[0].paused.process.identity.pid);
     try testing.expectEqualStrings("app", records[0].paused.process.name_slice());
+}
+
+test "records_decode_counted: duplicate daemon line is malformed and keeps the first" {
+    // Feeds two daemon lines before and after table capacity, verifying the second counts as
+    // malformed rather than extra and never replaces the first.
+    var records: [2]Record = undefined;
+    const text =
+        "daemon 10 100 act\n" ++
+        "paused 42 200 300 1 app\n" ++
+        "daemon 20 200 watch\n";
+    const decoded = records_decode_counted(text, &records);
+    try testing.expectEqual(2, decoded.count);
+    try testing.expectEqual(1, decoded.malformed);
+    try testing.expectEqual(0, decoded.extra);
+    try testing.expectEqual(10, records[0].daemon.identity.pid);
+    try testing.expectEqual(100, records[0].daemon.identity.start_ticks);
+    try testing.expectEqual(Mode.act, records[0].daemon.mode);
+    try testing.expectEqual(42, records[1].paused.process.identity.pid);
+
+    var single: [1]Record = undefined;
+    const capped = records_decode_counted(
+        "daemon 10 100 act\ndaemon 20 200 watch\nspared 30 300 1024 app\n",
+        &single,
+    );
+    try testing.expectEqual(1, capped.count);
+    try testing.expectEqual(1, capped.malformed);
+    try testing.expectEqual(1, capped.extra);
+    try testing.expectEqual(10, single[0].daemon.identity.pid);
+}
+
+test "records_decode_counted: extra records past capacity are counted" {
+    // Feeds more valid records than the destination slice holds and verifies the excess count.
+    var records: [2]Record = undefined;
+    const text =
+        "daemon 10 100 act\n" ++
+        "spared 20 200 1024 first\n" ++
+        "quitting 30 300 2048 999 second\n" ++
+        "paused 40 400 4096 1 third\n";
+    const decoded = records_decode_counted(text, &records);
+    try testing.expectEqual(2, decoded.count);
+    try testing.expectEqual(0, decoded.malformed);
+    try testing.expectEqual(2, decoded.extra);
+    try testing.expectEqual(10, records[0].daemon.identity.pid);
+    try testing.expectEqual(20, records[1].spared.process.identity.pid);
 }
 
 test "line_encode: the longest lines fit, at the widest numbers" {

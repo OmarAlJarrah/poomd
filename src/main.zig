@@ -200,25 +200,51 @@ fn command_parse(argv: []const [*:0]const u8) Command {
     return .usage;
 }
 
+const StatePathResult = union(enum) {
+    valid: [:0]const u8,
+    unset,
+    not_absolute,
+    too_long,
+};
+
+fn env_slice(name: [*:0]const u8) ?[]const u8 {
+    const value = std.c.getenv(name) orelse return null;
+    return std.mem.span(value);
+}
+
+fn state_path_format(
+    runtime_raw: ?[]const u8,
+    buffer: *[linux.PATH_MAX - ".new".len]u8,
+) StatePathResult {
+    const raw = runtime_raw orelse return .unset;
+    if (!std.mem.startsWith(u8, raw, "/")) return .not_absolute;
+    const directory = std.mem.trimEnd(u8, raw, "/");
+    const path = std.mem.printSentinel(buffer, "{s}/poomd.state", .{directory}, 0) catch
+        return .too_long;
+    assert(path[0] == '/');
+    assert(path.len < buffer.len);
+    return .{ .valid = path };
+}
+
 /// Runs `poomd status` without locking memory, opening the bus, signalling, or writing files.
 fn status_command() noreturn {
-    const runtime_raw = std.c.getenv("XDG_RUNTIME_DIR") orelse {
-        status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is not set\n");
-        std.process.exit(@backingInt(status.Exit.failed));
+    var path_buffer: [linux.PATH_MAX - ".new".len]u8 = undefined;
+    const path = switch (state_path_format(env_slice("XDG_RUNTIME_DIR"), &path_buffer)) {
+        .valid => |path| path,
+        .unset => {
+            status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is not set\n");
+            std.process.exit(@backingInt(status.Exit.failed));
+        },
+        .not_absolute => {
+            status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is not absolute\n");
+            std.process.exit(@backingInt(status.Exit.failed));
+        },
+        .too_long => {
+            status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is too long\n");
+            std.process.exit(@backingInt(status.Exit.failed));
+        },
     };
-    const runtime_slice = std.mem.span(runtime_raw);
-    if (!std.mem.startsWith(u8, runtime_slice, "/")) {
-        status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is not absolute\n");
-        std.process.exit(@backingInt(status.Exit.failed));
-    }
-    const runtime_directory = std.mem.trimEnd(u8, runtime_slice, "/");
-    var path_buffer: [linux.PATH_MAX]u8 = undefined;
-    const path = std.mem.printSentinel(&path_buffer, "{s}/poomd.state", .{
-        runtime_directory,
-    }, 0) catch {
-        status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is too long\n");
-        std.process.exit(@backingInt(status.Exit.failed));
-    };
+    assert(path[0] == '/');
     var output_buffer: [status.output_length_max]u8 = undefined;
     var error_buffer: [status.error_length_max]u8 = undefined;
     var standard = status.Writer.init(&output_buffer);
@@ -242,8 +268,7 @@ fn own_identity_read() process.Identity {
 fn config_read() Config {
     const Environment = struct {
         pub fn get(_: @This(), name: [*:0]const u8) ?[]const u8 {
-            const value = std.c.getenv(name) orelse return null;
-            return std.mem.span(value);
+            return env_slice(name);
         }
     };
     const options = ParseOptions{ .test_switches = build_options.test_switches };
@@ -262,17 +287,15 @@ fn config_read() Config {
 /// Validates XDG_RUNTIME_DIR and formats the state file's paths before connecting to the bus, so
 /// a bad path fails at once rather than after waiting for the notification server.
 fn state_paths_init() void {
-    const runtime_directory_raw = std.mem.span(std.c.getenv("XDG_RUNTIME_DIR") orelse
-        exit(.desktop_missing, "XDG_RUNTIME_DIR is not set", .{}));
-    if (!std.mem.startsWith(u8, runtime_directory_raw, "/")) {
-        exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{
-            runtime_directory_raw,
-        });
-    }
-    const runtime_directory = std.mem.trimEnd(u8, runtime_directory_raw, "/");
-    state_path = std.mem.printSentinel(&state_path_buffer, "{s}/poomd.state", .{
-        runtime_directory,
-    }, 0) catch exit(.config_invalid, "XDG_RUNTIME_DIR is too long", .{});
+    const runtime_raw = env_slice("XDG_RUNTIME_DIR");
+    state_path = switch (state_path_format(runtime_raw, &state_path_buffer)) {
+        .valid => |path| path,
+        .unset => exit(.desktop_missing, "XDG_RUNTIME_DIR is not set", .{}),
+        .not_absolute => exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{
+            runtime_raw.?,
+        }),
+        .too_long => exit(.config_invalid, "XDG_RUNTIME_DIR is too long", .{}),
+    };
     state_path_new = std.mem.printSentinel(&state_path_new_buffer, "{s}.new", .{
         state_path,
     }, 0) catch unreachable;
@@ -379,4 +402,36 @@ test command_parse {
     try std.testing.expectEqual(Command.status, command_parse(&.{ "poomd", "status" }));
     try std.testing.expectEqual(Command.usage, command_parse(&.{ "poomd", "--help" }));
     try std.testing.expectEqual(Command.usage, command_parse(&.{ "poomd", "status", "extra" }));
+}
+
+test state_path_format {
+    // Validates XDG_RUNTIME_DIR inputs: missing, empty, relative, normal, trailing slashes,
+    // root, exact max length, and one byte past the limit.
+    var buffer: [linux.PATH_MAX - ".new".len]u8 = undefined;
+    try std.testing.expectEqual(StatePathResult.unset, state_path_format(null, &buffer));
+    try std.testing.expectEqual(StatePathResult.not_absolute, state_path_format("", &buffer));
+    try std.testing.expectEqual(
+        StatePathResult.not_absolute,
+        state_path_format("rel/dir", &buffer),
+    );
+
+    const normal = state_path_format("/run/user/1000", &buffer);
+    try std.testing.expectEqualStrings("/run/user/1000/poomd.state", normal.valid);
+
+    const trimmed = state_path_format("/run/user/1000///", &buffer);
+    try std.testing.expectEqualStrings("/run/user/1000/poomd.state", trimmed.valid);
+
+    const root = state_path_format("/", &buffer);
+    try std.testing.expectEqualStrings("/poomd.state", root.valid);
+
+    const dir_length_max = buffer.len - 1 - "/poomd.state".len;
+    var long_dir: [dir_length_max + 1]u8 = @splat('a');
+    long_dir[0] = '/';
+    const at_limit = state_path_format(long_dir[0..dir_length_max], &buffer);
+    try std.testing.expectEqual(buffer.len - 1, at_limit.valid.len);
+
+    try std.testing.expectEqual(
+        StatePathResult.too_long,
+        state_path_format(&long_dir, &buffer),
+    );
 }

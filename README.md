@@ -70,7 +70,8 @@ processes). It only reads; it locks no memory, opens no bus and writes no file. 
 for a usage error.
 
 From a terminal, you can also answer a paused process directly: `kill -CONT PID` resumes it (and
-poomd spares it at its pause size at the next check), and `kill -KILL PID` ends it immediately.
+poomd spares it at its pause size at the next check), and `kill -KILL PID` ends it immediately
+(and poomd notices it is gone at the next check).
 
 ## Settings
 
