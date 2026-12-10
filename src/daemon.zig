@@ -425,6 +425,10 @@ pub fn DaemonType(
         fn pause_add(daemon: *Daemon, subject: *const question.Subject, now_ms: u64) bool {
             const entry = &subject.process;
             assert(entry.identity.pid > 0);
+            assert(entry.name_length > 0);
+            assert(subject.growth != null);
+            assert(subject.growth.?.bytes > 0);
+            assert(subject.growth.?.bytes <= entry.size_bytes);
             assert(!daemon.pauses.full());
             if (!effects.process_signal(daemon.context, entry.identity, .stop)) return false;
             daemon.pauses.push(.{

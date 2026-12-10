@@ -103,6 +103,10 @@ pub fn text_write(subject: *const Subject, memory: ?procfs.Memory, buffers: *Buf
     assert(subject.process.name_length > 0);
     assert(subject.process.name_length <= name_length_max);
     assert(subject.process.identity.pid > 0);
+    if (subject.growth) |growth| {
+        assert(growth.bytes > 0);
+        assert(growth.bytes <= subject.process.size_bytes);
+    }
 
     const name = subject.process.name_slice();
     const name_escaped = markup_escape(name, &buffers.name_escaped);
@@ -122,6 +126,11 @@ fn text_write_body(
 ) [:0]const u8 {
     assert(subject.process.identity.pid > 0);
     assert(name_escaped.len > 0);
+    assert(name_escaped.len <= name_escaped_length_max);
+    if (subject.growth) |growth| {
+        assert(growth.bytes > 0);
+        assert(growth.bytes <= subject.process.size_bytes);
+    }
 
     var size_buffer: [size_length_max]u8 = undefined;
     const size = size_format(subject.process.size_bytes, &size_buffer);
@@ -189,12 +198,14 @@ pub fn size_format(bytes: u64, buffer: *[size_length_max]u8) []const u8 {
     return formatted;
 }
 
-/// Bytes in GiB, rounded down to a tenth.
+/// Bytes in GiB, from 1 GiB up, rounded down to a tenth.
 fn size_gib(bytes: u64) struct { whole: u64, tenth: u64 } {
+    assert(bytes >= gib);
     // In 128 bits, since ten times the largest u64 overflows it; gib / 10 would not be exact.
     const tenths: u64 = @intCast(@divFloor(@as(u128, bytes) * 10, gib));
     const whole = @divFloor(tenths, 10);
     const tenth = tenths % 10;
+    assert(whole >= 1);
     assert(tenth < 10);
     assert(whole * gib <= bytes);
     return .{ .whole = whole, .tenth = tenth };
@@ -207,6 +218,8 @@ fn text_write_span_tenths(within_ms: u64) struct { whole: u64, tenth: u64 } {
     const tenth = tenths % 10;
     assert(tenth < 10);
     assert(tenths >= 1);
+    assert(@as(u128, tenths) * 100 >= within_ms);
+    if (within_ms > 0) assert(@as(u128, tenths - 1) * 100 < within_ms);
     return .{ .whole = whole, .tenth = tenth };
 }
 
@@ -217,6 +230,8 @@ fn text_write_available_percent(memory: procfs.Memory) u32 {
     const scaled = @as(u128, memory.ram_bytes_available) * 100;
     const percent: u32 = @intCast(@divFloor(scaled, memory.ram_bytes_total));
     assert(percent <= 100);
+    assert(@as(u128, percent) * memory.ram_bytes_total <= scaled);
+    assert(@as(u128, percent + 1) * memory.ram_bytes_total > scaled);
     return percent;
 }
 
