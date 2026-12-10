@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         for (0..due_max) |_| {
             const due = server_one.schedule.take_due(now_ms) orelse break;
             if (due.call) |call| {
-                server_one.reply(call, due.notification_id, now_ms);
+                server_one.reply(call, due.notification_id, due.has_actions, now_ms);
             } else {
                 server_one.press(due.notification_id);
             }
@@ -87,10 +87,13 @@ const usage =
 const bus_name = "org.freedesktop.Notifications";
 const object_path = "/org/freedesktop/Notifications";
 const interface = bus_name;
-/// A notification closed by a call to CloseNotification, as the specification numbers reasons.
+/// NotificationClosed reasons, as the freedesktop specification numbers them.
+const closed_by_dismissal = 2;
 const closed_by_call = 3;
 const delay_ms_max = 10 * 60 * std.time.ms_per_s;
 const key_length_max = 32;
+const actions_strings_max = 32;
+const actions_log_max = 256;
 const due_max = 16;
 /// How long it waits for a message before it looks at what is due: how late a reply or a press
 /// may be.
@@ -112,6 +115,8 @@ const Due = struct {
     due_ms: u64,
     /// The Notify call to reply to, held by a reference; null for a press.
     call: ?*Message,
+    /// Whether the Notify call offered actions, so a press may follow its reply.
+    has_actions: bool,
 };
 
 const Schedule = struct {
@@ -193,15 +198,29 @@ const Server = struct {
             &body,
         );
         if (read <= 0) return read_error(read);
+        var actions_buffer: [actions_log_max]u8 = undefined;
+        const actions = actions_read(call, &actions_buffer) orelse return read_error(0);
 
-        server.notification_id_last += 1;
-        const notification_id = server.notification_id_last;
+        const notification_id: u32 = if (replaces_id > 0) id: {
+            server.notification_id_last = @max(server.notification_id_last, replaces_id);
+            server.schedule.presses_cancel(replaces_id);
+            break :id replaces_id;
+        } else id: {
+            server.notification_id_last += 1;
+            break :id server.notification_id_last;
+        };
         assert(notification_id > 0); // 0 is no notification, as replaces_id says.
         assert(server.schedule.count <= due_max);
+        info("Notify {d} (replaces {d}, actions [{s}]): {s} | {s}", .{
+            notification_id, replaces_id, actions.text, summary, body,
+        });
+        if (sd_bus.sd_bus_message_get_expect_reply(call) == 0) return 1;
+
         const due = Due{
             .notification_id = notification_id,
             .due_ms = clock.monotonic_ms() + server.settings.reply_delay_ms,
             .call = call,
+            .has_actions = actions.count > 0,
         };
         if (!server.schedule.add(due)) {
             info("Notify {d}: too many pending; answered at once", .{notification_id});
@@ -210,7 +229,6 @@ const Server = struct {
         }
         const held = sd_bus.sd_bus_message_ref(call); // Released once it is answered.
         assert(held == call);
-        info("Notify {d}: {s}", .{ notification_id, summary });
         return 1;
     }
 
@@ -243,8 +261,14 @@ const Server = struct {
         return 1;
     }
 
-    /// Answers a Notify call that is due, then schedules its press.
-    fn reply(server: *Server, call: *Message, notification_id: u32, now_ms: u64) void {
+    /// Answers a Notify call that is due, then schedules its press when it offered actions.
+    fn reply(
+        server: *Server,
+        call: *Message,
+        notification_id: u32,
+        has_actions: bool,
+        now_ms: u64,
+    ) void {
         assert(notification_id > 0);
         assert(notification_id <= server.notification_id_last);
         defer _ = sd_bus.sd_bus_message_unref(call);
@@ -254,11 +278,13 @@ const Server = struct {
             return;
         }
         info("answered Notify {d}", .{notification_id});
+        if (!has_actions) return;
         if (server.settings.key == null) return;
         const press_due = Due{
             .notification_id = notification_id,
             .due_ms = now_ms + server.settings.press_after_ms,
             .call = null,
+            .has_actions = true,
         };
         if (!server.schedule.add(press_due)) {
             info("too many pending: no press on {d}", .{notification_id});
@@ -285,6 +311,17 @@ const Server = struct {
             return;
         }
         info("pressed {s} on {d}", .{ key, notification_id });
+        // Plasma closes the notification after a button press; emit NotificationClosed too.
+        const closed = sd_bus.sd_bus_emit_signal(
+            server.bus,
+            object_path,
+            interface,
+            "NotificationClosed",
+            "uu",
+            id,
+            @as(c_uint, closed_by_dismissal),
+        );
+        if (closed < 0) info("could not emit NotificationClosed for {d}", .{notification_id});
     }
 };
 
@@ -336,6 +373,35 @@ fn method_callback(
     if (method_is(call, "Notify")) return server.notify(call);
     if (method_is(call, "CloseNotification")) return server.close(call);
     return 0; // Not one it serves: sd-bus answers that the method is unknown.
+}
+
+/// Reads the Notify actions string array into a comma-separated summary for the log.
+fn actions_read(
+    call: *Message,
+    buffer: *[actions_log_max]u8,
+) ?struct { count: u32, text: []const u8 } {
+    if (sd_bus.sd_bus_message_enter_container(call, 'a', "s") < 0) return null;
+    var count: u32 = 0;
+    var length: usize = 0;
+    for (0..actions_strings_max) |_| {
+        var entry: [*:0]const u8 = undefined;
+        const got = sd_bus.sd_bus_message_read_basic(call, 's', @ptrCast(&entry));
+        if (got < 0) return null;
+        if (got == 0) break;
+        const text = std.mem.span(entry);
+        const separator: []const u8 = if (count == 0) "" else if (count % 2 == 1) "=" else ", ";
+        if (length + separator.len + text.len <= buffer.len) {
+            @memcpy(buffer[length..][0..separator.len], separator);
+            length += separator.len;
+            @memcpy(buffer[length..][0..text.len], text);
+            length += text.len;
+        }
+        count += 1;
+    }
+    if (sd_bus.sd_bus_message_exit_container(call) < 0) return null;
+    assert(length <= buffer.len);
+    assert(count <= actions_strings_max);
+    return .{ .count = count / 2, .text = buffer[0..length] };
 }
 
 fn read_error(read: c_int) c_int {
@@ -399,8 +465,18 @@ test Schedule {
     // Entries come out once due, in any order, and a closed notification loses its presses but
     // keeps its reply; a full schedule refuses more.
     var schedule = Schedule.empty;
-    try std.testing.expect(schedule.add(.{ .notification_id = 1, .due_ms = 100, .call = null }));
-    try std.testing.expect(schedule.add(.{ .notification_id = 2, .due_ms = 50, .call = null }));
+    try std.testing.expect(schedule.add(.{
+        .notification_id = 1,
+        .due_ms = 100,
+        .call = null,
+        .has_actions = true,
+    }));
+    try std.testing.expect(schedule.add(.{
+        .notification_id = 2,
+        .due_ms = 50,
+        .call = null,
+        .has_actions = true,
+    }));
     try std.testing.expectEqual(null, schedule.take_due(49));
     try std.testing.expectEqual(2, schedule.take_due(50).?.notification_id);
     try std.testing.expectEqual(null, schedule.take_due(99));
@@ -408,9 +484,24 @@ test Schedule {
     try std.testing.expectEqual(0, schedule.count);
 
     const call: *Message = @ptrFromInt(0x1000); // Never followed: the schedule only keeps it.
-    try std.testing.expect(schedule.add(.{ .notification_id = 3, .due_ms = 10, .call = call }));
-    try std.testing.expect(schedule.add(.{ .notification_id = 3, .due_ms = 20, .call = null }));
-    try std.testing.expect(schedule.add(.{ .notification_id = 4, .due_ms = 20, .call = null }));
+    try std.testing.expect(schedule.add(.{
+        .notification_id = 3,
+        .due_ms = 10,
+        .call = call,
+        .has_actions = true,
+    }));
+    try std.testing.expect(schedule.add(.{
+        .notification_id = 3,
+        .due_ms = 20,
+        .call = null,
+        .has_actions = true,
+    }));
+    try std.testing.expect(schedule.add(.{
+        .notification_id = 4,
+        .due_ms = 20,
+        .call = null,
+        .has_actions = false,
+    }));
     schedule.presses_cancel(3);
     try std.testing.expectEqual(2, schedule.count);
     try std.testing.expectEqual(call, schedule.take_due(10).?.call.?);
@@ -418,9 +509,19 @@ test Schedule {
 
     for (0..due_max) |index| {
         const id: u32 = @intCast(index + 1);
-        try std.testing.expect(schedule.add(.{ .notification_id = id, .due_ms = 0, .call = null }));
+        try std.testing.expect(schedule.add(.{
+            .notification_id = id,
+            .due_ms = 0,
+            .call = null,
+            .has_actions = true,
+        }));
     }
-    try std.testing.expect(!schedule.add(.{ .notification_id = 99, .due_ms = 0, .call = null }));
+    try std.testing.expect(!schedule.add(.{
+        .notification_id = 99,
+        .due_ms = 0,
+        .call = null,
+        .has_actions = true,
+    }));
     schedule.deinit();
     try std.testing.expectEqual(0, schedule.count);
 }

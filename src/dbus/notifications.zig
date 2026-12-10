@@ -24,6 +24,8 @@ pub const Action = struct {
 
 pub const Notification = struct {
     application: [:0]const u8,
+    /// The notification this one rewrites in place, or 0 for a new one.
+    replaces_id: u32,
     icon: [:0]const u8,
     summary: [:0]const u8,
     body: [:0]const u8,
@@ -337,7 +339,7 @@ fn notify_append(message: *Message, notification: *const Notification) bool {
         message,
         "susss",
         notification.application.ptr,
-        @as(c_uint, 0), // Replaces no earlier notification.
+        @as(c_uint, notification.replaces_id),
         notification.icon.ptr,
         notification.summary.ptr,
         notification.body.ptr,

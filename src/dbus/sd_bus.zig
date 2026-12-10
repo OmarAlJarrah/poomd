@@ -91,6 +91,18 @@ pub extern "c" fn sd_bus_message_is_method_call(
     interface: ?[*:0]const u8,
     member: ?[*:0]const u8,
 ) c_int;
+pub extern "c" fn sd_bus_message_get_expect_reply(message: *Message) c_int;
+pub extern "c" fn sd_bus_message_enter_container(
+    message: *Message,
+    type: c_char,
+    contents: [*:0]const u8,
+) c_int;
+pub extern "c" fn sd_bus_message_exit_container(message: *Message) c_int;
+pub extern "c" fn sd_bus_message_read_basic(
+    message: *Message,
+    type: c_char,
+    ret: *anyopaque,
+) c_int;
 pub extern "c" fn sd_bus_message_ref(message: *Message) ?*Message;
 pub extern "c" fn sd_bus_reply_method_return(call: *Message, types: ?[*:0]const u8, ...) c_int;
 pub extern "c" fn sd_bus_emit_signal(

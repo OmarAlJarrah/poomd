@@ -164,6 +164,7 @@ pub const Desktop = struct {
         assert(body.len > 0);
         const notification = notifications.Notification{
             .application = "poomd",
+            .replaces_id = 0,
             .icon = "dialog-error",
             .summary = summary,
             .body = body,
@@ -224,6 +225,7 @@ pub const Desktop = struct {
         const text = question.text_write(subject, memory, &desktop.question_buffers);
         const notification = notifications.Notification{
             .application = "poomd",
+            .replaces_id = 0,
             .icon = "dialog-warning",
             .summary = text.summary,
             .body = text.body,
