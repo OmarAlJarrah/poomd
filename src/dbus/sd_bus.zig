@@ -58,7 +58,6 @@ pub extern "c" fn sd_bus_message_close_container(message: *Message) c_int;
 pub extern "c" fn sd_bus_message_read(message: *Message, types: [*:0]const u8, ...) c_int;
 pub extern "c" fn sd_bus_message_is_method_error(message: *Message, name: ?[*:0]const u8) c_int;
 pub extern "c" fn sd_bus_message_get_cookie(message: *Message, cookie: *u64) c_int;
-pub extern "c" fn sd_bus_message_get_reply_cookie(message: *Message, cookie: *u64) c_int;
 pub extern "c" fn sd_bus_message_unref(message: ?*Message) ?*Message;
 
 pub extern "c" fn sd_bus_call(

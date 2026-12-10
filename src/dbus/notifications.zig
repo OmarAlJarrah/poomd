@@ -187,19 +187,22 @@ pub const Client = struct {
         return cookie;
     }
 
-    /// The reply to a `notify_send` call, inside the callback it was sent with; null when it
-    /// names no call. The call's slot is released first, by the slot sd-bus is dispatching, so
-    /// that a reply that cannot be read still frees its place in `pending`.
+    /// The reply to a `notify_send` call, inside the callback it was sent with, by the call it
+    /// answers; null when the slot sd-bus is dispatching is none of `pending`'s. The slot is
+    /// released whatever the reply holds, and a reply that cannot be read counts as an error, so
+    /// that the caller asks again rather than wait for good.
     pub fn reply_take(client: *Client, message: ?*Message) ?Reply {
         const slot = sd_bus.sd_bus_get_current_slot(client.bus);
         for (client.pending.slice(), 0..) |entry, index| {
             if (entry.slot != slot) continue;
             const removed = client.pending.swap_remove(@intCast(index));
             assert(removed.slot == slot);
+            assert(removed.cookie > 0);
             _ = sd_bus.sd_bus_slot_unref(removed.slot);
-            break;
+            const notification_id = if (message) |reply| reply_read(reply) else null;
+            return .{ .cookie = removed.cookie, .notification_id = notification_id };
         }
-        return reply_read(message orelse return null);
+        return null;
     }
 
     /// Shows a notification and waits until the server took it, returning its ID: for the last
@@ -372,22 +375,14 @@ fn notify_append(message: *Message, notification: *const Notification) bool {
     return sd_bus.sd_bus_message_append(message, "i", timeout) >= 0;
 }
 
-/// The reply to `notify_send`, or null when it names no call.
-fn reply_read(message: *Message) ?Reply {
-    var cookie: u64 = 0;
-    if (sd_bus.sd_bus_message_get_reply_cookie(message, &cookie) < 0) return null;
-    if (cookie == 0) return null;
-    assert(cookie > 0);
-    if (sd_bus.sd_bus_message_is_method_error(message, null) > 0) {
-        return .{ .cookie = cookie, .notification_id = null };
-    }
+/// The notification ID in a reply to `notify_send`; null for an error, a reply that cannot be
+/// read, or 0, which the specification reserves for "none".
+fn reply_read(message: *Message) ?u32 {
+    if (sd_bus.sd_bus_message_is_method_error(message, null) > 0) return null;
     var notification_id: c_uint = 0;
-    if (sd_bus.sd_bus_message_read(message, "u", &notification_id) <= 0) {
-        return .{ .cookie = cookie, .notification_id = null };
-    }
-    // The specification reserves 0 for "none".
-    const id: ?u32 = if (notification_id == 0) null else notification_id;
-    return .{ .cookie = cookie, .notification_id = id };
+    if (sd_bus.sd_bus_message_read(message, "u", &notification_id) <= 0) return null;
+    if (notification_id == 0) return null;
+    return notification_id;
 }
 
 pub fn action_read(message: *Message) ?Invoked {
