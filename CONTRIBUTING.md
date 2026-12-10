@@ -57,10 +57,11 @@ Branches are named `type/short-desc`, after the commit types: `fix/scan-reused-p
   clean whatever the branch holds. The squash's body is set when merging: by default it pastes
   every commit's message (`gh api 'repos/{owner}/{repo}' --jq .squash_merge_commit_message`), so
   write messages that could stand on `main`, and edit out a stale one at merge.
-- **Stacked pull requests** land on their base, not on `main`. Merge the base's branch into a
-  stacked branch before `main`, each as a merge of its own, and run `zig build test` after each.
-  Once the base has squash-landed, retarget the pull request to `main`, and merge the base's final
-  head before `main`, so that only real overlaps conflict.
+- **Stacked pull requests** target their base's branch, so that each shows only its own diff, and
+  land on `main` like any other: never merge one into its base's branch. Merge the base's branch
+  into a stacked branch before `main`, each as a merge of its own, and run `zig build test` after
+  each. Once the base has squash-landed, retarget the pull request to `main`, and merge the base's
+  final head before `main`, so that only real overlaps conflict.
 - **Review a pull request as soon as it opens**: read its whole diff against its base as a
   reviewer who was not there, with AGENTS.md's "Enforced by review" beside it. Land what you find
   as new commits, then review again, until a round finds nothing.
