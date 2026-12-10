@@ -201,15 +201,19 @@ pub fn memory_parse(text: []const u8) ?Memory {
     var ram_bytes_available: ?u64 = null;
     var swap_bytes_free: ?u64 = null;
     var lines = std.mem.splitScalar(u8, text, '\n');
+    // A key given twice is no meminfo the kernel wrote: which value to trust is unknown.
     for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
         if (number_after(line, "MemTotal:")) |kib| {
+            if (ram_bytes_total != null) return null;
             ram_bytes_total = std.math.mul(u64, kib, 1024) catch return null;
         }
         if (number_after(line, "MemAvailable:")) |kib| {
+            if (ram_bytes_available != null) return null;
             ram_bytes_available = std.math.mul(u64, kib, 1024) catch return null;
         }
         if (number_after(line, "SwapFree:")) |kib| {
+            if (swap_bytes_free != null) return null;
             swap_bytes_free = std.math.mul(u64, kib, 1024) catch return null;
         }
     } else unreachable; // splitScalar yields at most text.len + 1 items before null.
@@ -308,6 +312,15 @@ test memory_parse {
     try std.testing.expectEqual(null, memory_parse("MemTotal: 5 kB\n"));
     const duplicate = "MemTotal: 5 kB\nMemTotal: 5 kB\nMemTotal: 5 kB\n";
     try std.testing.expectEqual(null, memory_parse(duplicate));
+    // All three, and one again: each key, given twice, is refused.
+    const keys = [_][]const u8{ "MemTotal: 6 kB\n", "MemAvailable: 1 kB\n", "SwapFree: 0 kB\n" };
+    const complete = "MemTotal: 5 kB\nMemAvailable: 1 kB\nSwapFree: 0 kB\n";
+    try std.testing.expect(memory_parse(complete) != null);
+    for (keys) |key| {
+        var buffer: [complete.len + 32]u8 = undefined;
+        const twice = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ complete, key });
+        try std.testing.expectEqual(null, memory_parse(twice));
+    }
     const overflow = "MemTotal: 18014398509481984 kB\nMemAvailable: 1 kB\nSwapFree: 0 kB\n";
     try std.testing.expectEqual(null, memory_parse(overflow));
     const inconsistent = "MemTotal: 5 kB\nMemAvailable: 6 kB\nSwapFree: 1 kB\n";
