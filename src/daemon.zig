@@ -9,8 +9,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const BoundedArrayType = @import("stdx/bounded_array.zig").BoundedArrayType;
-const Answer = @import("question.zig").Answer;
-const size_gib = @import("question.zig").size_gib;
+const question = @import("question.zig");
+const Answer = question.Answer;
 const Config = @import("config.zig").Config;
 const Event = @import("event.zig").Event;
 const log = @import("log.zig");
@@ -380,9 +380,10 @@ pub fn DaemonType(
                 .stopped_seen = false,
             });
             daemon.state_dirty = true;
-            const size = size_gib(subject.size_bytes);
-            log.info("paused {s} (PID {d}, {d}.{d} GiB), growing as memory ran low", .{
-                subject.name_slice(), subject.identity.pid, size.whole, size.tenth,
+            var size_buffer: [question.size_length_max]u8 = undefined;
+            const size = question.size_format(subject.size_bytes, &size_buffer);
+            log.info("paused {s} (PID {d}, {s}), growing as memory ran low", .{
+                subject.name_slice(), subject.identity.pid, size,
             });
             return true;
         }

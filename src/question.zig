@@ -36,9 +36,16 @@ pub const Buffers = struct {
 /// The summary is plain text. The body is markup to a server that says "body-markup", as
 /// Plasma does, so the name in it is escaped.
 const summary_format = "Paused {s}";
-const body_format = "{s} (PID {d}) was using {d}.{d} GiB and still growing while memory was " ++
+const body_format = "{s} (PID {d}) was using {s} and still growing while memory was " ++
     "nearly full. It is paused, and keeps its memory until you choose.";
-const gib = 1024 * 1024 * 1024;
+const mib = 1024 * 1024;
+const gib = 1024 * mib;
+
+/// The longest formatted size, at the largest u64.
+pub const size_length_max = length: {
+    const largest = size_gib(std.math.maxInt(u64));
+    break :length std.fmt.comptimePrint("{d}.{d} GiB", .{ largest.whole, largest.tenth }).len;
+};
 
 /// "&amp;", the longest that one byte of a name becomes when escaped.
 const entity_length_max = "&amp;".len;
@@ -46,12 +53,13 @@ const name_escaped_length_max = name_length_max * entity_length_max;
 
 /// The longest texts: the formats with the longest name, the widest PID and the largest size.
 const summary_length_max = summary_format.len + name_length_max;
-const body_length_max = body_format.len + name_escaped_length_max + 10 + 20 + 1;
+const body_length_max = body_format.len + name_escaped_length_max + 10 + size_length_max;
 
 comptime {
     // One button for each answer, in the order of the answers.
     assert(choices.len == std.enums.values(Answer).len);
     for (choices, 0..) |choice, index| assert(@backingInt(choice.answer) == index);
+    assert(size_length_max >= "1023 MiB".len);
 }
 
 /// The answer a button's key gives, or null for another key, such as the server's "default".
@@ -66,11 +74,12 @@ pub fn text_write(process: *const Process, buffers: *Buffers) Text {
 
     const name = process.name_slice();
     const name_escaped = markup_escape(name, &buffers.name_escaped);
-    const size = size_gib(process.size_bytes);
+    var size_buffer: [size_length_max]u8 = undefined;
+    const size = size_format(process.size_bytes, &size_buffer);
     const summary = std.mem.printSentinel(&buffers.summary, summary_format, .{name}, 0) catch
         unreachable;
     const body = std.mem.printSentinel(&buffers.body, body_format, .{
-        name_escaped, process.identity.pid, size.whole, size.tenth,
+        name_escaped, process.identity.pid, size,
     }, 0) catch unreachable;
     assert(summary.len > 0);
     assert(body.len > 0);
@@ -100,8 +109,23 @@ fn markup_escape(text: []const u8, buffer: *[name_escaped_length_max]u8) []const
     return buffer[0..length];
 }
 
+/// MiB under 1 GiB, GiB with one decimal from there, rounded down.
+pub fn size_format(bytes: u64, buffer: *[size_length_max]u8) []const u8 {
+    const formatted = if (bytes < gib)
+        std.fmt.bufPrint(buffer, "{d} MiB", .{@divFloor(bytes, mib)}) catch unreachable
+    else formatted: {
+        const size = size_gib(bytes);
+        break :formatted std.fmt.bufPrint(buffer, "{d}.{d} GiB", .{
+            size.whole, size.tenth,
+        }) catch unreachable;
+    };
+    assert(formatted.len > 0);
+    assert(formatted.len <= size_length_max);
+    return formatted;
+}
+
 /// Bytes in GiB, rounded down to a tenth.
-pub fn size_gib(bytes: u64) struct { whole: u64, tenth: u64 } {
+fn size_gib(bytes: u64) struct { whole: u64, tenth: u64 } {
     // In 128 bits, since ten times the largest u64 overflows it; gib / 10 would not be exact.
     const tenths: u64 = @intCast(@divFloor(@as(u128, bytes) * 10, gib));
     const whole = @divFloor(tenths, 10);
@@ -153,9 +177,22 @@ test text_write {
     try std.testing.expectEqual(name_length_max, std.mem.count(u8, longest, "&amp;"));
 }
 
-test size_gib {
-    try std.testing.expectEqual(0, size_gib(0).whole);
-    try std.testing.expectEqual(1, size_gib(gib + gib / 2).whole);
-    try std.testing.expectEqual(5, size_gib(gib + gib / 2).tenth);
-    try std.testing.expectEqual(9, size_gib(gib - 1).tenth); // Rounds down, never up to 1.0.
+test size_format {
+    // Under 1 GiB rounds down to whole MiB; from 1 GiB, to tenths of a GiB, up to u64 max.
+    const cases = [_]struct { bytes: u64, expected: []const u8 }{
+        .{ .bytes = 0, .expected = "0 MiB" },
+        .{ .bytes = 1, .expected = "0 MiB" },
+        .{ .bytes = mib - 1, .expected = "0 MiB" },
+        .{ .bytes = mib, .expected = "1 MiB" },
+        .{ .bytes = 32 * mib, .expected = "32 MiB" },
+        .{ .bytes = gib - 1, .expected = "1023 MiB" },
+        .{ .bytes = gib, .expected = "1.0 GiB" },
+        .{ .bytes = gib + gib / 2, .expected = "1.5 GiB" },
+        .{ .bytes = 2 * gib - 1, .expected = "1.9 GiB" },
+        .{ .bytes = std.math.maxInt(u64), .expected = "17179869183.9 GiB" },
+    };
+    var buffer: [size_length_max]u8 = undefined;
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.expected, size_format(case.bytes, &buffer));
+    }
 }
