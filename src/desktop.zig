@@ -283,7 +283,15 @@ pub const Desktop = struct {
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        const invoked = notifications.action_read(message orelse return 0) orelse return 0;
+        assert(userdata != null);
+        const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
+        const signal = message orelse return 0;
+        // A press sent to poomd alone by another client would otherwise answer the question.
+        if (!desktop.client.signal_from_owner(signal)) {
+            log.info("ignoring a button press that the notification server did not send", .{});
+            return 0;
+        }
+        const invoked = notifications.action_read(signal) orelse return 0;
         assert(invoked.notification_id > 0);
         // Another key, such as the server's "default", is no answer.
         const answer = question.answer_parse(invoked.key) orelse return 0;
@@ -299,7 +307,11 @@ pub const Desktop = struct {
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        const notification_id = notifications.closed_read(message orelse return 0) orelse return 0;
+        assert(userdata != null);
+        const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
+        const signal = message orelse return 0;
+        if (!desktop.client.signal_from_owner(signal)) return 0;
+        const notification_id = notifications.closed_read(signal) orelse return 0;
         assert(notification_id > 0);
         event_record(userdata, .{ .closed = .{ .notification_id = notification_id } });
         return 0;
@@ -312,7 +324,10 @@ pub const Desktop = struct {
     ) callconv(.c) c_int {
         assert(userdata != null);
         const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
-        const change = notifications.owner_change_read(message orelse return 0);
+        const signal = message orelse return 0;
+        // Another client could otherwise name any owner, and have every reply ignored.
+        if (!notifications.signal_from_bus(signal)) return 0;
+        const change = notifications.owner_change_read(signal);
         desktop.client.owner_follow(change);
         // Unread, the change counts as a server leaving: a question asked twice is the lesser
         // harm than one that no server will answer.
