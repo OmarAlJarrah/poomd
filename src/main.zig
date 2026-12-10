@@ -15,19 +15,23 @@
 //! poomd locks its memory, so it is not swapped out exactly when it is needed, and refuses to
 //! run when the lock fails.
 //!
-//! The cost, roughly: a check reads /proc/meminfo, under 2 KiB, every 500 ms, which takes about
-//! 30 us of CPU with the wait around it. Only when RAM available is within twice the threshold,
-//! now or by the next check, does it scan /proc: the cgroup file of every process on the system,
-//! about 500 on a desktop, kernel threads included, then the status and stat files of the 80 or
-//! so that qualify. That is some 660 files, two reads each, about 1 ms of CPU a scan as
-//! measured. Each of the two scan tables keeps, beside each process, its size when the window
-//! started: 32 KiB a table.
+//! The cost, roughly: a check reads /proc/meminfo every 500 ms. Only when RAM available is
+//! within twice the threshold, now or by the next check, does it scan /proc: the cgroup file of
+//! every process on the system, kernel threads included, then the status and stat files of those
+//! that qualify, two reads a file. Each of the two scan tables takes 192 KiB: 4096 processes of
+//! 40 bytes, and beside each its size when the window started.
 //!
-//! The threshold is 4.6 GiB on 31 GiB of RAM. Looking one interval ahead, poomd scans from the
+//! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
+//! 275HX with 31 GiB of RAM: /proc/meminfo is 1.7 KiB, and a check takes 39 to 48 us of CPU with
+//! the wait around it. A scan reads the cgroup files of some 560 processes and the status and
+//! stat files of the 104 that qualify, in 1.2 ms of CPU. One thread faults memory in at 4.4 GB/s
+//! in small pages, and at 14 GB/s in huge pages once memory is compacted.
+//!
+//! On those 31 GiB the threshold is 4.6 GiB. Looking one interval ahead, poomd scans from the
 //! first check that finds memory near low by the next, and pauses at the first that finds it
 //! low by the next: a runaway is paused before RAM available falls under the threshold at any
 //! rate under about 10 GB/s, the threshold an interval, and before RAM runs out at any rate
-//! under about 20 GB/s. One thread faulting in huge pages reaches 13 GB/s.
+//! under about 20 GB/s.
 //!
 //! Falls and growth add up over the window, so that a slow leak counts: one that loses 64 MiB
 //! within 10 s, 6.4 MiB/s, is caught; a slower one is as much noise as leak.
