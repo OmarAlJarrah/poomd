@@ -48,8 +48,11 @@ const hold_ms = 60 * 60 * std.time.ms_per_s;
 /// The smallest page on Linux: a byte written every this many makes every page resident, whatever
 /// the page size.
 const touch_stride_bytes = 4096;
-/// "/sys/fs/cgroup", a cgroup path as long as /proc/PID/cgroup can hold, and a file's name.
-const cgroup_file_path_max = 8 * 1024 + 64;
+/// "/sys/fs/cgroup", the cgroup's path and a file's name, with the terminating zero: the kernel
+/// opens no longer path, so a cgroup whose file does not fit could not be read anyway.
+const cgroup_file_path_max = std.os.linux.PATH_MAX;
+/// A limit file holds "max" or a number of bytes, at most the widest u64, and a newline.
+const limit_text_max = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u64)}).len;
 
 const Plan = struct {
     step_mib: u32,
@@ -166,7 +169,8 @@ fn cgroup_path(text: []const u8) ?[]const u8 {
 fn cgroup_limit_set(path: []const u8, comptime name: []const u8) bool {
     assert(path[0] == '/');
     var path_buffer: [cgroup_file_path_max]u8 = undefined;
-    var file_buffer: [64]u8 = undefined;
+    // A byte to spare, by which file_read sees that it read the file whole.
+    var file_buffer: [limit_text_max + 1]u8 = undefined;
     const format = "/sys/fs/cgroup{s}/" ++ name;
     const file_path = std.mem.printSentinel(&path_buffer, format, .{path}, 0) catch return false;
     assert(file_path.len < path_buffer.len);
