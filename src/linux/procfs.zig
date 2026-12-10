@@ -104,6 +104,72 @@ pub fn directory_open(pid: linux.pid_t) ?linux.fd_t {
     return @intCast(opened);
 }
 
+pub const FilePrefix = struct {
+    bytes: []const u8,
+    /// True when the file filled the buffer and may hold more bytes past it.
+    truncated: bool,
+};
+
+/// Reads the beginning of `name` inside `directory_fd` into `buffer`, keeping the prefix when the
+/// file is longer than `buffer` (for /proc/PID/cmdline). Null when unreadable.
+pub fn file_read_prefix_at(
+    directory_fd: linux.fd_t,
+    name: [*:0]const u8,
+    buffer: []u8,
+) ?FilePrefix {
+    assert(directory_fd >= 0);
+    assert(name[0] != '/');
+    assert(buffer.len > 0);
+
+    const opened = linux.openat(directory_fd, name, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+
+    var length: usize = 0;
+    for (0..file_reads_max) |_| {
+        if (length == buffer.len) {
+            // Probe one more byte to distinguish an exact fit from a longer file.
+            var extra: [1]u8 = undefined;
+            const probe = linux.read(fd, &extra, 1);
+            const probe_errno = linux.errno(probe);
+            if (probe_errno == .INTR) continue;
+            if (probe_errno != .SUCCESS) return null;
+            return .{ .bytes = buffer[0..length], .truncated = probe > 0 };
+        }
+        const got = linux.read(fd, buffer[length..].ptr, buffer.len - length);
+        const read_errno = linux.errno(got);
+        if (read_errno == .INTR) continue;
+        if (read_errno != .SUCCESS) return null;
+        if (got == 0) break;
+        assert(got <= buffer.len - length);
+        length += got;
+    } else return .{ .bytes = buffer[0..length], .truncated = true };
+
+    assert(length < buffer.len);
+    return .{ .bytes = buffer[0..length], .truncated = false };
+}
+
+/// Reads the symbolic link target of `name` inside `directory_fd` into `buffer` (/proc/PID/cwd).
+/// Returns null when unreadable or when the target fills `buffer` and may have been cut short.
+pub fn readlink_at(directory_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    assert(directory_fd >= 0);
+    assert(name[0] != '/');
+    assert(buffer.len > 0);
+
+    const got = linux.readlinkat(directory_fd, name, buffer.ptr, buffer.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    if (got == 0) return null;
+    if (got >= buffer.len) return null;
+    assert(got < buffer.len);
+    return buffer[0..got];
+}
+
 fn file_read_at(directory_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) FileRead {
     assert(buffer.len > 0);
     if (directory_fd == linux.AT.FDCWD) {
@@ -373,4 +439,27 @@ test "directory_open: reads cgroup, status and stat from this test's pinned /pro
     try std.testing.expect(cgroup_read_at(directory_fd) != null);
     try std.testing.expect(status_read_at(directory_fd) != null);
     try std.testing.expect(stat_read_at(directory_fd) != null);
+
+    // Prefix read distinguishes an exact-fit buffer from a truncated one; readlink_at reads cwd.
+    var full_buffer: [4096]u8 = undefined;
+    const full = file_read_prefix_at(directory_fd, "cmdline", &full_buffer).?;
+    try std.testing.expect(full.bytes.len > 1);
+    try std.testing.expect(!full.truncated);
+    var exact_buffer: [4096]u8 = undefined;
+    const exact = file_read_prefix_at(directory_fd, "cmdline", exact_buffer[0..full.bytes.len]).?;
+    try std.testing.expectEqualSlices(u8, full.bytes, exact.bytes);
+    try std.testing.expect(!exact.truncated);
+    var short_buffer: [4096]u8 = undefined;
+    const short = file_read_prefix_at(
+        directory_fd,
+        "cmdline",
+        short_buffer[0 .. full.bytes.len - 1],
+    ).?;
+    try std.testing.expectEqualSlices(u8, full.bytes[0 .. full.bytes.len - 1], short.bytes);
+    try std.testing.expect(short.truncated);
+
+    var cwd_buffer: [linux.PATH_MAX]u8 = undefined;
+    const cwd = readlink_at(directory_fd, "cwd", &cwd_buffer).?;
+    try std.testing.expect(cwd.len > 0);
+    try std.testing.expectEqual('/', cwd[0]);
 }

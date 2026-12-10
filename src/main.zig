@@ -19,8 +19,10 @@
 //! within twice the threshold, now or by the next check, does it scan /proc: the cgroup file of
 //! every process on the system, kernel threads included, then a pinned /proc/PID directory
 //! descriptor and the cgroup, status and stat files of those in app.slice and background.slice,
-//! two reads a file. Each of the two scan tables takes 192 KiB: 4096 processes of 40 bytes, and
-//! beside each its size when the window started.
+//! two reads a file. When sending a question, each paused member adds reads of /proc/PID/cmdline
+//! (once stopped), /proc/PID/cwd, /proc/PID/cgroup and /proc/PID/stat. Each of the two scan
+//! tables takes 192 KiB: 4096 processes of 40 bytes, and beside each its size when the window
+//! started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with
@@ -54,6 +56,7 @@ const Desktop = @import("desktop.zig").Desktop;
 const log = @import("log.zig");
 const notifications = @import("dbus/notifications.zig");
 const process = @import("linux/process.zig");
+const process_describe = @import("linux/process_describe.zig");
 const process_scan = @import("linux/process_scan.zig");
 const procfs = @import("linux/procfs.zig");
 const question = @import("question.zig");
@@ -154,7 +157,7 @@ comptime {
     const static_bytes = @sizeOf(Desktop) + @sizeOf(Daemon) + @sizeOf(@TypeOf(records)) +
         @sizeOf(@TypeOf(state_path_buffer)) + @sizeOf(@TypeOf(state_path_new_buffer)) +
         @sizeOf(@TypeOf(state_path_unreadable_buffer)) + procfs.buffers_bytes +
-        process_scan.buffers_bytes + state_file.buffers_bytes;
+        process_describe.buffers_bytes + process_scan.buffers_bytes + state_file.buffers_bytes;
     assert(static_bytes <= 1024 * 1024);
     // Startup waits at most five minutes for the notification server, timeouts included.
     const wait_ms_max = (server_attempts_max - 1) * server_attempt_interval_ms +
@@ -316,6 +319,7 @@ test {
     _ = @import("integration_notifications.zig");
     _ = @import("linux/clock.zig");
     _ = @import("linux/process.zig");
+    _ = @import("linux/process_describe.zig");
     _ = @import("linux/process_scan.zig");
     _ = @import("linux/procfs.zig");
     _ = @import("log.zig");

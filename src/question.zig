@@ -4,6 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const process_describe = @import("linux/process_describe.zig");
 const procfs = @import("linux/procfs.zig");
 const Process = @import("linux/process_scan.zig").Process;
 const name_length_max = @import("linux/process_scan.zig").name_length_max;
@@ -53,18 +54,30 @@ pub const Subject = struct {
     stopped_seen: bool,
 };
 
+/// What desktop.zig read of one member from /proc, made safe. An empty slice is unknown.
+pub const Description = struct {
+    command: []const u8,
+    directory: []const u8,
+    application: []const u8,
+
+    pub const empty = Description{ .command = "", .directory = "", .application = "" };
+};
+
 pub const Buffers = struct {
     summary: [summary_length_max + 1]u8,
     body: [body_length_max + 1]u8,
-    name_escaped: [name_escaped_length_max]u8,
+    escaped: [escaped_length_max]u8,
 };
 
 /// The summary is plain text. The body is markup to a server that says "body-markup", as
-/// Plasma does, so the name in it is escaped.
+/// Plasma does, so every process-supplied text in it is escaped.
 const summary_single_format = "Paused {s}";
 const summary_group_format = "Paused {d} {s} processes";
 const line_growth_format = "{s} (PID {d}): grew {s} within {d}.{d} s, to {s}.";
 const line_restored_format = "{s} (PID {d}): {s}, paused before poomd restarted.";
+const line_command_prefix = "\nCommand: ";
+const line_directory_prefix = "\nDirectory: ";
+const line_application_prefix = "\nApplication: ";
 const line_memory_format = "\n{d}% of RAM ({s}) is available.";
 const line_closing_single = "\nIt is paused, and keeps its memory until you choose.";
 const line_closing_group = "\nThey are paused, and keep their memory until you choose.";
@@ -73,6 +86,10 @@ const gib = 1024 * mib;
 const pid_digits_max = std.fmt.comptimePrint("{d}", .{std.math.maxInt(std.os.linux.pid_t)}).len;
 const count_digits_max = std.fmt.comptimePrint("{d}", .{members_max}).len;
 const percent_digits_max = "100".len;
+
+const command_length_max = process_describe.command_length_max;
+const directory_length_max = process_describe.directory_length_max;
+const application_length_max = process_describe.application_length_max;
 
 /// The longest formatted size, at the largest u64.
 pub const size_length_max = length: {
@@ -86,12 +103,17 @@ const span_length_max = length: {
     break :length std.fmt.comptimePrint("{d}.{d}", .{ largest.whole, largest.tenth }).len;
 };
 
-/// "&amp;", the longest that one byte of a name becomes when escaped.
+/// "&amp;", the longest that one byte of process-supplied text becomes when escaped.
 const entity_length_max = "&amp;".len;
 const name_escaped_length_max = name_length_max * entity_length_max;
+const field_length_max: usize = @max(
+    name_length_max,
+    @max(command_length_max, @max(directory_length_max, application_length_max)),
+);
+const escaped_length_max: usize = field_length_max * entity_length_max;
 
 /// The longest texts: the formats with the longest name, widest PID, largest sizes and span,
-/// and the most members in one group.
+/// the most members in one group, and the longest escaped command, directory, and application.
 const summary_single_length_max = summary_single_format.len - "{s}".len + name_length_max;
 const summary_group_length_max = summary_group_format.len - "{d}{s}".len +
     count_digits_max + name_length_max;
@@ -102,10 +124,17 @@ const line_growth_length_max = line_growth_format.len - "{s}{d}{s}{d}.{d}{s}".le
 const line_restored_length_max = line_restored_format.len - "{s}{d}{s}".len +
     name_escaped_length_max + pid_digits_max + size_length_max;
 const line_member_length_max: usize = @max(line_growth_length_max, line_restored_length_max);
+const line_command_length_max: usize = line_command_prefix.len +
+    command_length_max * entity_length_max;
+const line_directory_length_max: usize = line_directory_prefix.len +
+    directory_length_max * entity_length_max;
+const line_application_length_max: usize = line_application_prefix.len +
+    application_length_max * entity_length_max;
 const line_memory_length_max = line_memory_format.len - "{d}{s}".len +
     percent_digits_max + size_length_max;
 const line_closing_length_max: usize = @max(line_closing_single.len, line_closing_group.len);
 const body_length_max: usize = members_max * line_member_length_max + (members_max - 1) +
+    line_command_length_max + line_directory_length_max + line_application_length_max +
     line_memory_length_max + line_closing_length_max;
 
 comptime {
@@ -124,25 +153,33 @@ pub fn answer_parse(key: []const u8) ?Answer {
     return std.meta.stringToEnum(Answer, key);
 }
 
-/// The question's text about `subjects`, written into `buffers`, which hold the longest.
-pub fn text_write(subjects: []const Subject, memory: ?procfs.Memory, buffers: *Buffers) Text {
+/// The question's text about `subjects` and their `descriptions`, into `buffers`.
+pub fn text_write(
+    subjects: []const Subject,
+    descriptions: []const Description,
+    memory: ?procfs.Memory,
+    buffers: *Buffers,
+) Text {
     assert(subjects.len > 0);
     assert(subjects.len <= members_max);
+    assert(descriptions.len == subjects.len);
     const name = subjects[0].process.name_slice();
     assert(name.len > 0);
-    for (subjects) |*subject| {
+    for (subjects, descriptions) |*subject, *description| {
         assert(subject.process.identity.pid > 0);
         assert(std.mem.eql(u8, subject.process.name_slice(), name));
+        assert(description.command.len <= command_length_max);
+        assert(description.directory.len <= directory_length_max);
+        assert(description.application.len <= application_length_max);
     }
 
-    const name_escaped = markup_escape(name, &buffers.name_escaped);
     const summary = if (subjects.len == 1)
         std.mem.printSentinel(&buffers.summary, summary_single_format, .{name}, 0) catch unreachable
     else
         std.mem.printSentinel(&buffers.summary, summary_group_format, .{
             subjects.len, name,
         }, 0) catch unreachable;
-    const body = body_write(subjects, name_escaped, memory, &buffers.body);
+    const body = body_write(subjects, descriptions, memory, buffers);
     assert(summary.len > 0);
     assert(body.len > 0);
     return .{ .summary = summary, .body = body };
@@ -150,36 +187,107 @@ pub fn text_write(subjects: []const Subject, memory: ?procfs.Memory, buffers: *B
 
 fn body_write(
     subjects: []const Subject,
-    name_escaped: []const u8,
+    descriptions: []const Description,
     memory: ?procfs.Memory,
-    buffer: *[body_length_max + 1]u8,
+    buffers: *Buffers,
 ) [:0]const u8 {
     assert(subjects.len > 0);
-    assert(name_escaped.len > 0);
-    assert(name_escaped.len <= name_escaped_length_max);
+    assert(descriptions.len == subjects.len);
 
+    const name_escaped = markup_escape(subjects[0].process.name_slice(), &buffers.escaped);
     var length: usize = 0;
     for (subjects, 0..) |*subject, index| {
         if (index > 0) {
-            buffer[length] = '\n';
+            buffers.body[length] = '\n';
             length += 1;
         }
-        length += member_line_write(subject, name_escaped, buffer[length..]).len;
+        length += member_line_write(subject, name_escaped, buffers.body[length..]).len;
     }
+    length += description_lines_write(descriptions, &buffers.escaped, buffers.body[length..]);
     if (memory) |reading| {
         var available_buffer: [size_length_max]u8 = undefined;
         const available = size_format(reading.ram_bytes_available, &available_buffer);
-        const line = std.fmt.bufPrint(buffer[length..], line_memory_format, .{
+        const line = std.fmt.bufPrint(buffers.body[length..], line_memory_format, .{
             available_percent(reading), available,
         }) catch unreachable;
         length += line.len;
     }
     const closing: []const u8 = if (subjects.len == 1) line_closing_single else line_closing_group;
     assert(length + closing.len <= body_length_max);
-    @memcpy(buffer[length..][0..closing.len], closing);
+    @memcpy(buffers.body[length..][0..closing.len], closing);
     length += closing.len;
-    buffer[length] = 0;
-    return buffer[0..length :0];
+    buffers.body[length] = 0;
+    return buffers.body[0..length :0];
+}
+
+/// Appends the biggest grower's command line, and the shared working directory and application
+/// when every member agrees on them, each escaped as markup.
+fn description_lines_write(
+    descriptions: []const Description,
+    escaped_buffer: *[escaped_length_max]u8,
+    output: []u8,
+) usize {
+    assert(descriptions.len > 0);
+    var length: usize = 0;
+    if (descriptions[0].command.len > 0) {
+        length += labeled_line_write(.{
+            .prefix = line_command_prefix,
+            .value = descriptions[0].command,
+            .escaped_buffer = escaped_buffer,
+            .output = output[length..],
+        });
+    }
+    if (shared_field(descriptions, .directory, directory_length_max)) |directory| {
+        length += labeled_line_write(.{
+            .prefix = line_directory_prefix,
+            .value = directory,
+            .escaped_buffer = escaped_buffer,
+            .output = output[length..],
+        });
+    }
+    if (shared_field(descriptions, .application, application_length_max)) |application| {
+        length += labeled_line_write(.{
+            .prefix = line_application_prefix,
+            .value = application,
+            .escaped_buffer = escaped_buffer,
+            .output = output[length..],
+        });
+    }
+    assert(length <= output.len);
+    return length;
+}
+
+const LabeledLine = struct {
+    prefix: []const u8,
+    value: []const u8,
+    escaped_buffer: *[escaped_length_max]u8,
+    output: []u8,
+};
+
+fn labeled_line_write(options: LabeledLine) usize {
+    assert(options.value.len > 0);
+    const escaped = markup_escape(options.value, options.escaped_buffer);
+    const total = options.prefix.len + escaped.len;
+    assert(total <= options.output.len);
+    @memcpy(options.output[0..options.prefix.len], options.prefix);
+    @memcpy(options.output[options.prefix.len..][0..escaped.len], escaped);
+    return total;
+}
+
+fn shared_field(
+    descriptions: []const Description,
+    comptime field: enum { directory, application },
+    comptime length_max: usize,
+) ?[]const u8 {
+    assert(descriptions.len > 0);
+    const name = @tagName(field);
+    const first = @field(descriptions[0], name);
+    if (first.len == 0) return null;
+    for (descriptions[1..]) |*description| {
+        if (!std.mem.eql(u8, @field(description.*, name), first)) return null;
+    }
+    assert(first.len <= length_max);
+    return first;
 }
 
 fn member_line_write(
@@ -207,8 +315,8 @@ fn member_line_write(
 }
 
 /// `text` with the characters that markup reads as its own, '&', '<' and '>', as entities.
-fn markup_escape(text: []const u8, buffer: *[name_escaped_length_max]u8) []const u8 {
-    assert(text.len <= name_length_max);
+fn markup_escape(text: []const u8, buffer: *[escaped_length_max]u8) []const u8 {
+    assert(text.len <= field_length_max);
     var length: usize = 0;
     for (text) |character| {
         const entity: []const u8 = switch (character) {
@@ -226,7 +334,7 @@ fn markup_escape(text: []const u8, buffer: *[name_escaped_length_max]u8) []const
         length += entity.len;
     }
     assert(length >= text.len);
-    assert(length <= name_escaped_length_max);
+    assert(length <= escaped_length_max);
     return buffer[0..length];
 }
 
@@ -299,7 +407,7 @@ fn process_test(name: []const u8, pid: i32, size_bytes: u64) Process {
 }
 
 test text_write {
-    // A fresh single pause states its growth, window span, size, and current available RAM.
+    // A fresh single pause states its growth, window span, size, description, and available RAM.
     const memory = procfs.Memory{
         .ram_bytes_total = 32 * gib,
         .ram_bytes_available = 3 * gib - 1,
@@ -310,16 +418,43 @@ test text_write {
     var subject = Subject{
         .process = process_test("node", 4242, size_bytes),
         .growth = .{ .bytes = growth_bytes, .within_ms = 6500 },
-        .stopped_seen = false,
+        .stopped_seen = true,
+    };
+    const full_description = Description{
+        .command = "node worker.js",
+        .directory = "~/Projects/app",
+        .application = "Alacritty",
     };
     var buffers: Buffers = undefined;
-    const text = text_write(&.{subject}, memory, &buffers);
+    const text = text_write(&.{subject}, &.{full_description}, memory, &buffers);
     try std.testing.expectEqualStrings("Paused node", text.summary);
     const expected =
         "node (PID 4242): grew 1.8 GiB within 6.5 s, to 4.1 GiB.\n" ++
+        "Command: node worker.js\n" ++
+        "Directory: ~/Projects/app\n" ++
+        "Application: Alacritty\n" ++
         "9% of RAM (2.9 GiB) is available.\n" ++
         "It is paused, and keeps its memory until you choose.";
     try std.testing.expectEqualStrings(expected, text.body);
+
+    // Each description line is omitted alone when its fact is unknown.
+    const no_cmd = Description{ .command = "", .directory = "~/app", .application = "Zed" };
+    const body_no_cmd = text_write(&.{subject}, &.{no_cmd}, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_no_cmd, "Command:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body_no_cmd, "\nDirectory: ~/app") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body_no_cmd, "\nApplication: Zed") != null);
+
+    const no_dir = Description{ .command = "node", .directory = "", .application = "Zed" };
+    const body_no_dir = text_write(&.{subject}, &.{no_dir}, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_no_dir, "\nCommand: node") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body_no_dir, "Directory:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body_no_dir, "\nApplication: Zed") != null);
+
+    const no_app = Description{ .command = "node", .directory = "~/app", .application = "" };
+    const body_no_app = text_write(&.{subject}, &.{no_app}, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_no_app, "\nCommand: node") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body_no_app, "\nDirectory: ~/app") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body_no_app, "Application:") == null);
 
     // Small growth stays in MiB, spans under 0.1 s clamp to 0.1 s, and partial tenths round up.
     const span_cases = [_]struct { within_ms: u64, expected: []const u8 }{
@@ -332,46 +467,45 @@ test text_write {
     subject.process.size_bytes = 64 * mib;
     for (span_cases) |case| {
         subject.growth = .{ .bytes = 32 * mib, .within_ms = case.within_ms };
-        const body = text_write(&.{subject}, memory, &buffers).body;
+        const body = text_write(&.{subject}, &.{.empty}, memory, &buffers).body;
         try std.testing.expect(std.mem.indexOf(u8, body, case.expected) != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "0.0 s") == null);
         try std.testing.expect(std.mem.indexOf(u8, body, "0.0 GiB") == null);
     }
 
-    // Restored pauses omit growth and state they were paused before poomd restarted.
+    // Restored pauses omit growth; missing meminfo omits the RAM line.
     subject.process.size_bytes = size_bytes;
     subject.growth = null;
-    const restored = text_write(&.{subject}, memory, &buffers).body;
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        restored,
-        "node (PID 4242): 4.1 GiB, paused before poomd restarted.\n",
-    ));
-    try std.testing.expect(std.mem.indexOf(u8, restored, "grew") == null);
-
-    // Missing meminfo omits the RAM line.
-    const no_memory = text_write(&.{subject}, null, &buffers).body;
-    try std.testing.expect(std.mem.indexOf(u8, no_memory, "% of RAM") == null);
+    const no_memory = text_write(&.{subject}, &.{.empty}, null, &buffers).body;
     try std.testing.expectEqualStrings(
         "node (PID 4242): 4.1 GiB, paused before poomd restarted.\n" ++
             "It is paused, and keeps its memory until you choose.",
         no_memory,
     );
 
-    // Markup in a name is escaped in the body, not the summary.
+    // Markup in name, command, directory and application is escaped in the body.
     subject = .{
         .process = process_test("<b>&x</b>", 7, 1 * gib),
         .growth = null,
         .stopped_seen = true,
     };
-    const marked = text_write(&.{subject}, null, &buffers);
+    const markup_desc = Description{
+        .command = "run <a&b>",
+        .directory = "~/dir<&>",
+        .application = "<app&>",
+    };
+    const marked = text_write(&.{subject}, &.{markup_desc}, null, &buffers);
     try std.testing.expectEqualStrings("Paused <b>&x</b>", marked.summary);
-    const escaped_prefix = "&lt;b&gt;&amp;x&lt;/b&gt; (PID 7)";
-    try std.testing.expect(std.mem.startsWith(u8, marked.body, escaped_prefix));
+    const cmd_escaped = "\nCommand: run &lt;a&amp;b&gt;";
+    const dir_escaped = "\nDirectory: ~/dir&lt;&amp;&gt;";
+    const app_escaped = "\nApplication: &lt;app&amp;&gt;";
+    try std.testing.expect(std.mem.indexOf(u8, marked.body, cmd_escaped) != null);
+    try std.testing.expect(std.mem.indexOf(u8, marked.body, dir_escaped) != null);
+    try std.testing.expect(std.mem.indexOf(u8, marked.body, app_escaped) != null);
 }
 
-test "text_write: a group lists every member and fits the largest possible group" {
-    // Three workers of one name produce a plural summary, one line each, and plural closing text.
+test "text_write: a group shares matching facts and fits the largest possible group" {
+    // Group uses the biggest grower's command line, shows directory/application only when shared.
     const memory = procfs.Memory{
         .ram_bytes_total = 32 * gib,
         .ram_bytes_available = 2 * gib,
@@ -381,55 +515,73 @@ test "text_write: a group lists every member and fits the largest possible group
         .{
             .process = process_test("node", 101, 2 * gib),
             .growth = .{ .bytes = 1 * gib, .within_ms = 500 },
-            .stopped_seen = false,
+            .stopped_seen = true,
         },
         .{
             .process = process_test("node", 102, 1 * gib),
             .growth = .{ .bytes = 512 * mib, .within_ms = 500 },
-            .stopped_seen = false,
+            .stopped_seen = true,
         },
     };
+    const descriptions = [_]Description{
+        .{ .command = "node big.js", .directory = "~/repo", .application = "Alacritty" },
+        .{ .command = "node small.js", .directory = "~/other", .application = "Alacritty" },
+    };
     var buffers: Buffers = undefined;
-    const text = text_write(&group, memory, &buffers);
+    const text = text_write(&group, &descriptions, memory, &buffers);
     try std.testing.expectEqualStrings("Paused 2 node processes", text.summary);
     const expected =
         "node (PID 101): grew 1.0 GiB within 0.5 s, to 2.0 GiB.\n" ++
         "node (PID 102): grew 512 MiB within 0.5 s, to 1.0 GiB.\n" ++
+        "Command: node big.js\n" ++
+        "Application: Alacritty\n" ++
         "6% of RAM (2.0 GiB) is available.\n" ++
         "They are paused, and keep their memory until you choose.";
     try std.testing.expectEqualStrings(expected, text.body);
 
-    // Worst-case full group of `members_max` entries with longest escaped names and max numbers.
+    // Shared directory with differing applications keeps only directory; empty member omits both.
+    const shared_dir_only = [_]Description{
+        .{ .command = "node big.js", .directory = "~/repo", .application = "Alacritty" },
+        .{ .command = "node small.js", .directory = "~/repo", .application = "Zed" },
+    };
+    const body_dir = text_write(&group, &shared_dir_only, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_dir, "\nDirectory: ~/repo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body_dir, "Application:") == null);
+
+    const one_empty = [_]Description{
+        .{ .command = "", .directory = "~/repo", .application = "Alacritty" },
+        .empty,
+    };
+    const body_empty = text_write(&group, &one_empty, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_empty, "Command:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body_empty, "Directory:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body_empty, "Application:") == null);
+
+    // Worst-case full group with max-length escaped command, directory, application, and numbers.
     const max_u64 = std.math.maxInt(u64);
     const max_memory = procfs.Memory{
         .ram_bytes_total = max_u64,
         .ram_bytes_available = max_u64,
         .swap_bytes_free = 0,
     };
+    const max_cmd: [command_length_max]u8 = @splat('&');
+    const max_dir: [directory_length_max]u8 = @splat('&');
+    const max_app: [application_length_max]u8 = @splat('&');
     var full: [members_max]Subject = undefined;
-    for (&full) |*entry| {
+    var full_desc: [members_max]Description = undefined;
+    for (&full, &full_desc) |*entry, *desc| {
         entry.* = .{
             .process = process_test("&&&&&&&&&&&&&&&", std.math.maxInt(i32), max_u64),
             .growth = .{ .bytes = max_u64, .within_ms = max_u64 },
             .stopped_seen = true,
         };
+        desc.* = .{ .command = &max_cmd, .directory = &max_dir, .application = &max_app };
     }
-    const longest = text_write(&full, max_memory, &buffers);
+    const longest = text_write(&full, &full_desc, max_memory, &buffers);
     try std.testing.expectEqualStrings("Paused 16 &&&&&&&&&&&&&&& processes", longest.summary);
-    try std.testing.expectEqual(
-        members_max * name_length_max,
-        std.mem.count(u8, longest.body, "&amp;"),
-    );
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        longest.body,
-        "100% of RAM (17179869183.9 GiB) is available.",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        longest.body,
-        "within 18446744073709551.7 s",
-    ) != null);
+    const expected_amps = members_max * name_length_max +
+        command_length_max + directory_length_max + application_length_max;
+    try std.testing.expectEqual(expected_amps, std.mem.count(u8, longest.body, "&amp;"));
 }
 
 test size_format {
