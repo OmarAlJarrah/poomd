@@ -42,6 +42,8 @@ const Simulation = struct {
     stops_delayed: bool,
     /// Whether every signal fails, though the processes are there.
     signals_fail: bool,
+    /// When nonzero, reading this PID's state while running flips it to stopped afterwards.
+    stop_after_running_pid: i32,
     request_last: u64,
     closes: BoundedArrayType(u32, 16),
     signals: BoundedArrayType(Signaled, 16),
@@ -71,6 +73,7 @@ const Simulation = struct {
         .processes = .empty,
         .stops_delayed = false,
         .signals_fail = false,
+        .stop_after_running_pid = 0,
         .request_last = 0,
         .closes = .empty,
         .signals = .empty,
@@ -166,7 +169,11 @@ const Simulation = struct {
 
     fn process_state(simulation: *Simulation, identity: process.Identity) process.State {
         const simulated = simulation.find(identity) orelse return .gone;
-        return simulated.state;
+        const state = simulated.state;
+        if (state == .running and identity.pid == simulation.stop_after_running_pid) {
+            simulated.state = .stopped;
+        }
+        return state;
     }
 
     fn process_admitted(simulation: *Simulation, identity: process.Identity) bool {
@@ -341,16 +348,36 @@ test "an answer whose signal fails keeps the process paused, and asks again late
     try testing.expectEqual(0, daemon.pauses.count);
 }
 
-test "after the notification server restarts, the question is asked again at once" {
+test "after the notification server stops and restarts, the question is asked once on start" {
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
     tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
 
-    tick_with(&daemon, .server_change, 1500);
+    // Server stops: notification state clears without firing a Notify while no server runs.
+    tick_with(&daemon, .server_stopped, 1500);
+    try testing.expectEqual(1, simulation.request_last);
+    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+    try testing.expectEqual(0, daemon.pauses.get(0).request);
+
+    // Server comes back: asked again at once, once.
+    tick_with(&daemon, .server_started, 2000);
     try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(2, daemon.pauses.get(0).request);
     try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+}
+
+test "a notification server that stops and stays down is retried after the repeat interval" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    tick_with(&daemon, .server_stopped, 1500);
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms - 1);
+    try testing.expectEqual(1, simulation.request_last);
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    try testing.expectEqual(2, simulation.request_last);
 }
 
 test "a notification closed unanswered is asked again after the repeat interval" {
@@ -416,16 +443,20 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
     daemon.init(&simulation, &config_test);
 
     const gone = process.Identity{ .pid = 999, .start_ticks = 1 };
+    var gone_process = simulation.get(100).process;
+    gone_process.identity = gone;
     const records = [_]state_file.Record{
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 9 } },
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(101).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(102).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = gone_process, .notification_id = 12 } },
         .{ .spared = simulation.identity_of(50) },
         .{ .spared = gone },
     };
     daemon.restore(&records);
     try testing.expect(simulation.closed(9)); // The previous run's notification.
+    try testing.expect(simulation.closed(12)); // Closed even though the paused process exited.
     try testing.expectEqual(1, daemon.pauses.count);
     try testing.expect(daemon.pauses.get(0).process.identity.eql(simulation.identity_of(100)));
     try testing.expectEqual(2, daemon.spared.count); // 102, which runs, and 50.
@@ -462,6 +493,23 @@ test "restore: a process listed both paused and spared is paused, and a kill ans
     tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1000);
     try testing.expectEqual(1, simulation.signaled_count(100, .kill));
     try testing.expectEqual(0, daemon.pauses.count);
+}
+
+test "restore: duplicate paused records cannot place one process in both pauses and spared" {
+    // If a duplicate paused record first sees the process running (sparing it) and then stopped,
+    // the second record must not also add it to pauses, which would violate the disjoint invariant.
+    var simulation = Simulation.empty;
+    simulation.process_add(100, 1 * gib);
+    simulation.stop_after_running_pid = 100;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+    const records = [_]state_file.Record{
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
+    };
+    daemon.restore(&records);
+    try testing.expectEqual(0, daemon.pauses.count);
+    try testing.expectEqual(1, daemon.spared.count);
 }
 
 test "a runaway too fast for the near band is paused one interval ahead of memory turning low" {

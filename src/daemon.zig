@@ -187,6 +187,7 @@ pub fn DaemonType(
                     assert(pause.request == reply.request);
                     pause.request = 0;
                     if (reply.notification_id) |notification_id| {
+                        assert(notification_id > 0);
                         pause.notification_id = notification_id;
                         // Recorded, so that a restart closes the notification it can no longer
                         // act on.
@@ -215,14 +216,25 @@ pub fn DaemonType(
                     pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
-                .server_change => {
-                    for (daemon.pauses.slice_mutable()) |*pause| {
-                        pause.notification_id = 0;
-                        pause.request = 0;
-                        pause.ask_due_ms = now_ms;
-                    }
-                    daemon.state_dirty = true;
+                .server_started => daemon.server_reset(now_ms),
+                .server_stopped => {
+                    daemon.server_reset(now_ms + daemon.config.notification_repeat_ms);
                 },
+            }
+        }
+
+        /// Clears on-screen notification state after the notification server starts or stops,
+        /// scheduling the next question at `ask_due_ms`.
+        fn server_reset(daemon: *Daemon, ask_due_ms: u64) void {
+            for (daemon.pauses.slice_mutable()) |*pause| {
+                if (pause.notification_id != 0) daemon.state_dirty = true;
+                pause.notification_id = 0;
+                pause.request = 0;
+                pause.ask_due_ms = ask_due_ms;
+            }
+            for (daemon.pauses.slice()) |*pause| {
+                assert(pause.notification_id == 0);
+                assert(pause.request == 0);
             }
         }
 
@@ -380,7 +392,8 @@ pub fn DaemonType(
         /// place.
         fn pauses_tend(daemon: *Daemon, now_ms: u64) void {
             var index = daemon.pauses.count;
-            while (index > 0) {
+            for (0..limits.pauses_max) |_| {
+                if (index == 0) break;
                 index -= 1;
                 // Ending a pause takes only this entry, or moves a later one into its place.
                 assert(index < daemon.pauses.count);
@@ -518,17 +531,24 @@ pub fn DaemonType(
 
         fn pause_restore(daemon: *Daemon, subject: *const Process, notification_id: u32) void {
             assert(subject.identity.pid > 0);
+            // The notification belonged to the previous run, which can no longer act on it:
+            // close it even if the process exited while poomd was down.
+            if (notification_id != 0) effects.question_close(daemon.context, notification_id);
             // The file is poomd's own, but a stale or edited one must not take it past its filter,
             // which never admits poomd itself.
             if (!effects.process_admitted(daemon.context, subject.identity)) return;
             if (daemon.pause_find_identity(subject.identity) != null) return; // Listed twice.
-            // The notification belonged to the previous run, which can no longer act on it.
-            if (notification_id != 0) effects.question_close(daemon.context, notification_id);
+            if (policy.identities_contain(daemon.spared.slice(), subject.identity)) return;
             switch (effects.process_state(daemon.context, subject.identity)) {
                 .gone => {},
                 .running => daemon.spare(subject.identity),
                 .stopped => {
-                    if (daemon.pauses.full()) return;
+                    if (daemon.pauses.full()) {
+                        log.info("not restoring {s} (PID {d}): {d} processes are paused already", .{
+                            subject.name_slice(), subject.identity.pid, limits.pauses_max,
+                        });
+                        return;
+                    }
                     daemon.pauses.push(.{
                         .process = subject.*,
                         .notification_id = 0,

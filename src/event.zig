@@ -8,6 +8,10 @@ pub const Event = union(enum) {
     notify_reply: struct { request: u64, notification_id: ?u32 },
     action: struct { notification_id: u32, answer: Answer },
     closed: struct { notification_id: u32 },
-    /// The notification server started or stopped, so no notification of poomd's is on screen.
-    server_change,
+    /// The notification server claimed its bus name: no earlier notification is on screen, so
+    /// poomd asks again at once.
+    server_started,
+    /// The notification server left the bus with no replacement yet: no earlier notification is
+    /// on screen, so poomd waits for a server to start, or retries after the repeat interval.
+    server_stopped,
 };
