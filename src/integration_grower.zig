@@ -175,9 +175,9 @@ fn cgroup_limit_set(path: []const u8, comptime name: []const u8) bool {
     return limit_set(text);
 }
 
-/// Whether a cgroup limit file holds a limit: a number, not "max".
+/// Whether a cgroup limit file holds a limit: a number, not "max". The text is input, so anything
+/// else, a second line included, is no limit.
 fn limit_set(text: []const u8) bool {
-    assert(std.mem.count(u8, text, "\n") <= 1); // A limit file holds one line.
     const value = std.mem.trimEnd(u8, text, "\n");
     if (value.len == 0) return false;
     if (std.mem.eql(u8, value, "max")) return false;
@@ -218,4 +218,5 @@ test limit_set {
     try std.testing.expect(!limit_set("max\n"));
     try std.testing.expect(!limit_set("\n"));
     try std.testing.expect(!limit_set("12 MiB\n"));
+    try std.testing.expect(!limit_set("1\n2\n"));
 }
