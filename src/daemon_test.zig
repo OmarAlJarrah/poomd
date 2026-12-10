@@ -237,7 +237,9 @@ const Simulation = struct {
     ) ?u64 {
         assert(subjects.len > 0);
         var buffers: question.Buffers = undefined;
-        const text = question.text_write(subjects, memory, &buffers);
+        var descriptions: [pauses_max]question.Description = undefined;
+        for (descriptions[0..subjects.len]) |*desc| desc.* = .empty;
+        const text = question.text_write(subjects, descriptions[0..subjects.len], memory, &buffers);
         assert(text.summary.len > 0);
         assert(text.body.len > 0);
         var recorded = BoundedArrayType(question.Subject, pauses_max).empty;
@@ -1168,4 +1170,60 @@ test "partial signal failure on a group keeps only the unsignaled member paused 
     try testing.expectEqual(2, simulation.questions.count);
     try testing.expectEqual(1, simulation.questions.get(1).subjects.count);
     try testing.expectEqual(100, simulation.questions.get(1).subjects.get(0).process.identity.pid);
+}
+
+test "a question written before the stop took effect is rewritten once stopped" {
+    // With delayed stops, the first question goes out with stopped_seen false so there is no
+    // delay; once every member is seen stopped, it rewrites in place once, with no third send.
+    var simulation = Simulation.empty;
+    simulation.stops_delayed = true;
+    simulation.process_add_named(100, 1 * gib, "node");
+    simulation.process_add_named(101, 1 * gib, "node");
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.grow(101, 900 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(1, simulation.questions.count);
+    try testing.expectEqual(0, simulation.questions.get(0).replaces_id);
+    try testing.expect(!simulation.questions.get(0).subjects.get(0).stopped_seen);
+    try testing.expect(!simulation.questions.get(0).subjects.get(1).stopped_seen);
+
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    // Only member 100 stops first: still waiting for 101 before rewriting.
+    simulation.get(100).state = .stopped;
+    simulation.get(100).stop_pending = false;
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(1, simulation.questions.count);
+
+    // Once all members are seen stopped, rewrite in place once with replaces_id 7.
+    simulation.stops_deliver();
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(2, simulation.questions.count);
+    const rewrite = simulation.questions.get(1);
+    try testing.expectEqual(7, rewrite.replaces_id);
+    try testing.expect(rewrite.subjects.get(0).stopped_seen);
+    try testing.expect(rewrite.subjects.get(1).stopped_seen);
+
+    // After the rewrite reply arrives, subsequent ticks must not send a third question.
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 7 } }, 2500);
+    daemon.tick(&.{}, 3000);
+    try testing.expectEqual(2, simulation.questions.count);
+}
+
+test "a member never seen stopped never triggers a rewrite" {
+    // A process stuck in uninterruptible sleep stays running from /proc's view: the initial
+    // question stays as is, with no rewrite.
+    var simulation = Simulation.empty;
+    simulation.stops_delayed = true;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    daemon.tick(&.{}, 1500);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(1, simulation.questions.count);
 }
