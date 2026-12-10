@@ -50,16 +50,25 @@ const Simulation = struct {
     signal_fail_pid: i32,
     /// When nonzero, reading this PID's state while running flips it to stopped afterwards.
     stop_after_running_pid: i32,
+    /// When set, signals of this kind fail while other signals succeed.
+    signal_fail_kind: ?process.Signal,
     request_last: u64,
     closes: BoundedArrayType(u32, 16),
-    signals: BoundedArrayType(Signaled, 16),
+    signals: BoundedArrayType(Signaled, 64),
     questions: BoundedArrayType(QuestionSent, 16),
+    notes: BoundedArrayType(NoteSent, 16),
 
     const Simulated = struct {
         process: Process,
         state: process.State,
         admitted: bool,
         stop_pending: bool,
+        /// Whether SIGTERM was delivered while stopped and awaits SIGCONT.
+        term_pending: bool,
+        /// When true, the process keeps running after SIGTERM + SIGCONT instead of exiting at once.
+        term_ignored: bool,
+        /// When true, SIGKILL leaves the process alive until the test clears it (like D-state).
+        kill_delayed: bool,
     };
 
     const Signaled = struct { pid: i32, signal: process.Signal };
@@ -68,15 +77,30 @@ const Simulation = struct {
         memory: ?procfs.Memory,
         replaces_id: u32,
     };
+    const NoteSent = struct {
+        kind: enum { ended, resumed },
+        name: [15]u8,
+        name_length: u8,
+        outcomes: question.Outcomes,
+        available_percent: ?question.Change,
+        resumed_count: u32,
+        mark_bytes_min: u64,
+
+        fn name_slice(note: *const NoteSent) []const u8 {
+            return note.name[0..note.name_length];
+        }
+    };
 
     const effects = EffectsType(Simulation){
         .memory_read = memory_read,
         .processes_scan = processes_scan,
         .process_state = process_state,
+        .process_size = process_size,
         .process_admitted = process_admitted,
         .process_signal = process_signal,
         .question_send = question_send,
         .question_close = question_close,
+        .note_send = note_send,
         .monitor_open = monitor_open,
     };
 
@@ -88,10 +112,12 @@ const Simulation = struct {
         .signals_fail = false,
         .signal_fail_pid = 0,
         .stop_after_running_pid = 0,
+        .signal_fail_kind = null,
         .request_last = 0,
         .closes = .empty,
         .signals = .empty,
         .questions = .empty,
+        .notes = .empty,
     };
 
     fn process_add(simulation: *Simulation, pid: i32, size_bytes: u64) void {
@@ -118,6 +144,9 @@ const Simulation = struct {
             .state = .running,
             .admitted = true,
             .stop_pending = false,
+            .term_pending = false,
+            .term_ignored = false,
+            .kill_delayed = false,
         });
     }
 
@@ -202,6 +231,12 @@ const Simulation = struct {
         return state;
     }
 
+    fn process_size(simulation: *Simulation, identity: process.Identity) ?u64 {
+        const simulated = simulation.find(identity) orelse return null;
+        if (simulated.state == .gone) return null;
+        return simulated.process.size_bytes;
+    }
+
     fn process_admitted(simulation: *Simulation, identity: process.Identity) bool {
         const simulated = simulation.find(identity) orelse return false;
         return simulated.admitted;
@@ -216,6 +251,9 @@ const Simulation = struct {
         if (simulated.state == .gone) return false;
         if (simulation.signals_fail) return false;
         if (identity.pid == simulation.signal_fail_pid) return false;
+        if (simulation.signal_fail_kind) |kind| {
+            if (kind == signal) return false;
+        }
         simulation.signals.push(.{ .pid = identity.pid, .signal = signal });
         switch (signal) {
             .stop => if (simulation.stops_delayed) {
@@ -223,8 +261,20 @@ const Simulation = struct {
             } else {
                 simulated.state = .stopped;
             },
-            .kill => simulated.state = .gone,
-            .@"resume" => simulated.state = .running,
+            .terminate => if (simulated.state == .stopped) {
+                simulated.term_pending = true;
+            } else if (!simulated.term_ignored) {
+                simulated.state = .gone;
+            },
+            .@"resume" => if (simulated.term_pending) {
+                simulated.term_pending = false;
+                simulated.state = if (simulated.term_ignored) .running else .gone;
+            } else {
+                simulated.state = .running;
+            },
+            .kill => if (!simulated.kill_delayed) {
+                simulated.state = .gone;
+            },
         }
         return true;
     }
@@ -255,6 +305,39 @@ const Simulation = struct {
 
     fn question_close(simulation: *Simulation, notification_id: u32) void {
         simulation.closes.push(notification_id);
+    }
+
+    fn note_send(simulation: *Simulation, note: *const question.Note) void {
+        var buffers: question.NoteBuffers = undefined;
+        const text = question.note_write(note, &buffers);
+        assert(text.summary.len > 0);
+        assert(text.body.len > 0);
+        var recorded = NoteSent{
+            .kind = undefined,
+            .name = @splat(0),
+            .name_length = 0,
+            .outcomes = .{ .quit = 0, .killed_late = 0, .killed_growing = 0 },
+            .available_percent = null,
+            .resumed_count = 0,
+            .mark_bytes_min = 0,
+        };
+        switch (note.*) {
+            .ended => |ended| {
+                recorded.kind = .ended;
+                recorded.name_length = @intCast(ended.name.len);
+                @memcpy(recorded.name[0..ended.name.len], ended.name);
+                recorded.outcomes = ended.outcomes;
+                recorded.available_percent = ended.available_percent;
+            },
+            .resumed => |resumed| {
+                recorded.kind = .resumed;
+                recorded.name_length = @intCast(resumed.name.len);
+                @memcpy(recorded.name[0..resumed.name.len], resumed.name);
+                recorded.resumed_count = resumed.count;
+                recorded.mark_bytes_min = resumed.mark_bytes_min;
+            },
+        }
+        simulation.notes.push(recorded);
     }
 
     fn monitor_open(_: *Simulation) void {}
@@ -305,20 +388,45 @@ fn reply_from_other(request: u64, notification_id: ?u32) Event {
     } };
 }
 
-test "a grower is paused, asked about, and killed on the answer" {
+test "quit sends SIGTERM then SIGCONT, and the process that exits has quit" {
+    // Process 100 is paused, asked about, and answered with Quit. SIGTERM arrives before SIGCONT,
+    // the quitting record is written while it runs, and once gone an outcome note is sent.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
+    simulation.get(100).term_ignored = true; // Stay alive for one tick to inspect quitting state.
 
     // The notification's ID goes into the state file, so that a restart can close it.
     daemon.state_dirty = false;
     tick_with(&daemon, reply_from_owner(1, 7), 1000);
     try testing.expectEqual(7, daemon.groups.get(0).notification_id);
     try testing.expect(daemon.state_dirty);
-    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1500);
-    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
     try testing.expectEqual(0, daemon.pauses_count());
+    try testing.expectEqual(1, daemon.quitting.count);
     try testing.expect(simulation.closed(7));
+    try testing.expectEqual(0, simulation.notes.count);
+    // Signals recorded for PID 100: stop, then terminate, then resume in exact order.
+    try testing.expectEqual(3, simulation.signals.count);
+    try testing.expectEqual(.stop, simulation.signals.get(0).signal);
+    try testing.expectEqual(.terminate, simulation.signals.get(1).signal);
+    try testing.expectEqual(.@"resume", simulation.signals.get(2).signal);
+    var written: [Daemon.records_max]state_file.Record = undefined;
+    try testing.expectEqual(1, daemon.records_write(&written));
+    try testing.expectEqual(1500 + 5000, written[0].quitting.deadline_ms);
+
+    // Process exits before the deadline: recorded as quit, state cleared, outcome note sent.
+    simulation.get(100).state = .gone;
+    simulation.available_set(16 * gib);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(0, daemon.endings.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    const note = simulation.notes.get(0);
+    try testing.expectEqual(.ended, note.kind);
+    try testing.expectEqual(1, note.outcomes.quit);
+    try testing.expectEqual(12, note.available_percent.?.before); // 4 GiB / 32 GiB = 12%.
+    try testing.expectEqual(50, note.available_percent.?.after); // 16 GiB / 32 GiB = 50%.
 }
 
 test "resume spares the process until it doubles" {
@@ -415,14 +523,16 @@ test "an answer whose signal fails keeps the process paused, and asks again late
     try testing.expect(simulation.closed(7));
     try testing.expectEqual(.stopped, simulation.get(100).state);
 
-    // Asked again after the repeat interval, and the kill goes through this time.
+    // Asked again after the repeat interval, and the quit goes through this time.
     simulation.signals_fail = false;
     daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
     try testing.expectEqual(2, simulation.request_last);
     tick_with(&daemon, reply_from_owner(2, 8), 40_000);
-    tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .kill } }, 40_500);
-    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .quit } }, 40_500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .terminate));
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
     try testing.expectEqual(0, daemon.pauses_count());
+    try testing.expectEqual(0, daemon.quitting.count);
 }
 
 const server_stopped = Event{ .server_change = .{ .owner_left = true } };
@@ -490,8 +600,9 @@ test "a replaced server's late answer is ignored, and the new server is asked" {
 
     tick_with(&daemon, reply_from_owner(2, 6), 2000);
     try testing.expectEqual(6, daemon.groups.get(0).notification_id);
-    tick_with(&daemon, .{ .action = .{ .notification_id = 6, .answer = .kill } }, 2500);
-    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    tick_with(&daemon, .{ .action = .{ .notification_id = 6, .answer = .quit } }, 2500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .terminate));
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
 }
 
 test "a question sent as the name changed hands is closed when the new server shows it" {
@@ -606,7 +717,7 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
         .{ .spared = .{ .process = simulation.get(50).process } },
         .{ .spared = .{ .process = gone_process } },
     };
-    daemon.restore(&records);
+    daemon.restore(&records, 0);
     try testing.expect(simulation.closed(9)); // The previous run's notification.
     try testing.expect(simulation.closed(12)); // Closed even though the paused process exited.
     try testing.expectEqual(1, daemon.pauses_count());
@@ -625,7 +736,7 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
     try testing.expectEqual(3, daemon.records_write(&written));
 }
 
-test "restore: a process listed both paused and spared is paused, and a kill answer kills it" {
+test "restore: a process listed both paused and spared is paused, and a quit answer ends it" {
     // An edited file may list the spared line first; the pause still wins, since the process is
     // stopped, and a spared one that the filter does not admit is dropped.
     var simulation = Simulation.empty;
@@ -639,16 +750,18 @@ test "restore: a process listed both paused and spared is paused, and a kill ans
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
         .{ .spared = .{ .process = simulation.get(101).process } },
     };
-    daemon.restore(&records);
+    daemon.restore(&records, 0);
     try testing.expectEqual(1, daemon.pauses_count());
     try testing.expectEqual(0, daemon.spared.count);
 
     simulation.available_set(20 * gib);
     daemon.tick(&.{}, 0);
     tick_with(&daemon, reply_from_owner(1, 7), 500);
-    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1000);
-    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .terminate));
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
     try testing.expectEqual(0, daemon.pauses_count());
+    try testing.expectEqual(0, daemon.quitting.count);
 }
 
 test "restore: duplicate paused records cannot place one process in both pauses and spared" {
@@ -663,7 +776,7 @@ test "restore: duplicate paused records cannot place one process in both pauses 
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
     };
-    daemon.restore(&records);
+    daemon.restore(&records, 0);
     try testing.expectEqual(0, daemon.pauses_count());
     try testing.expectEqual(1, daemon.spared.count);
 }
@@ -931,8 +1044,8 @@ test "growers of different names in one check get a question each" {
 }
 
 test "an answer to a group acts on every member still paused" {
-    // Both kill and resume apply to every member in the group and close its notification.
-    inline for (.{ question.Answer.kill, question.Answer.@"resume" }) |answer| {
+    // Both quit and resume apply to every member in the group and close its notification.
+    inline for (.{ question.Answer.quit, question.Answer.@"resume" }) |answer| {
         var simulation = Simulation.empty;
         for ([_]i32{ 100, 101, 102 }) |pid| simulation.process_add_named(pid, 1 * gib, "node");
         var config = config_test;
@@ -948,9 +1061,11 @@ test "an answer to a group acts on every member still paused" {
         tick_with(&daemon, reply_from_owner(1, 7), 1000);
         tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = answer } }, 1500);
 
-        const expected_signal: process.Signal = if (answer == .kill) .kill else .@"resume";
         for ([_]i32{ 100, 101, 102 }) |pid| {
-            try testing.expectEqual(1, simulation.signaled_count(pid, expected_signal));
+            if (answer == .quit) {
+                try testing.expectEqual(1, simulation.signaled_count(pid, .terminate));
+            }
+            try testing.expectEqual(1, simulation.signaled_count(pid, .@"resume"));
         }
         try testing.expectEqual(0, daemon.pauses_count());
         try testing.expect(simulation.closed(7));
@@ -1051,7 +1166,7 @@ test "partial and total SIGSTOP failure form a group from what stopped, or none"
 
 test "an answer while a rewrite is in flight acts, and the rewrite's reply closes itself" {
     // Member 101 exits -> rewrite request 2 goes out for ID 7. Before reply 2 arrives, the user
-    // presses kill on ID 7: remaining member 100 is killed, and reply 2 closes its notification.
+    // presses quit on ID 7: remaining member 100 quits, and reply 2 closes its notification.
     var simulation = Simulation.empty;
     simulation.process_add_named(100, 1 * gib, "node");
     simulation.process_add_named(101, 1 * gib, "node");
@@ -1070,8 +1185,9 @@ test "an answer while a rewrite is in flight acts, and the rewrite's reply close
     daemon.tick(&.{}, 1500);
     try testing.expectEqual(2, daemon.groups.get(0).request);
 
-    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 2000);
-    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 2000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .terminate));
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
     try testing.expectEqual(0, daemon.groups.count);
     tick_with(&daemon, reply_from_owner(2, 9), 2500);
     try testing.expect(simulation.closed(9));
@@ -1108,12 +1224,12 @@ test "NotificationClosed for a replaced notification handles reply-after-close a
     try testing.expectEqual(3, simulation.request_last);
 }
 
-test "automatic answer applies to every member of a group" {
+test "automatic answer applies to every member of a group and sends a note" {
     var simulation = Simulation.empty;
     simulation.process_add_named(100, 1 * gib, "node");
     simulation.process_add_named(101, 1 * gib, "node");
     var config = config_test;
-    config.answer_automatic = .kill;
+    config.answer_automatic = .quit;
     var daemon: Daemon = undefined;
     daemon.init(&simulation, &config);
 
@@ -1123,10 +1239,15 @@ test "automatic answer applies to every member of a group" {
     simulation.grow(101, 900 * mib);
     simulation.available_set(available_low_bytes);
     daemon.tick(&.{}, 500);
-    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
-    try testing.expectEqual(1, simulation.signaled_count(101, .kill));
+    try testing.expectEqual(1, simulation.signaled_count(100, .terminate));
+    try testing.expectEqual(1, simulation.signaled_count(101, .terminate));
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
+    try testing.expectEqual(1, simulation.signaled_count(101, .@"resume"));
     try testing.expectEqual(0, daemon.groups.count);
+    try testing.expectEqual(0, daemon.quitting.count);
     try testing.expectEqual(0, simulation.questions.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(2, simulation.notes.get(0).outcomes.quit);
 }
 
 test "restore groups same-name records sharing a non-zero ID and keeps ID 0 separate" {
@@ -1149,7 +1270,7 @@ test "restore groups same-name records sharing a non-zero ID and keeps ID 0 sepa
         .{ .paused = .{ .process = simulation.get(103).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(104).process, .notification_id = 0 } },
     };
-    daemon.restore(&records);
+    daemon.restore(&records, 0);
     try testing.expectEqual(1, simulation.closes.count); // ID 7 closed once.
     try testing.expect(simulation.closed(7));
     try testing.expectEqual(3, daemon.groups.count);
@@ -1169,7 +1290,7 @@ test "restore groups same-name records sharing a non-zero ID and keeps ID 0 sepa
     daemon_zero.restore(&.{
         .{ .paused = .{ .process = simulation_zero.get(100).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation_zero.get(101).process, .notification_id = 0 } },
-    });
+    }, 0);
     try testing.expectEqual(2, daemon_zero.groups.count);
     try testing.expectEqual(1, daemon_zero.groups.get(0).members.count);
     try testing.expectEqual(1, daemon_zero.groups.get(1).members.count);
@@ -1230,7 +1351,7 @@ test "a full pause table partway through a multi-group check keeps the biggest g
     daemon.restore(&.{
         .{ .paused = .{ .process = simulation.get(10).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(11).process, .notification_id = 0 } },
-    });
+    }, 0);
     try testing.expectEqual(2, daemon.pauses_count());
 
     simulation.available_set(available_near_bytes);
@@ -1449,7 +1570,7 @@ test "a full spared table evicts the oldest entry and a restored mark stays enfo
         .{ .spared = .{ .process = simulation.get(12).process } },
         .{ .spared = .{ .process = simulation.get(13).process } },
         .{ .paused = .{ .process = simulation.get(14).process, .notification_id = 0 } },
-    });
+    }, 0);
     try testing.expectEqual(4, daemon.spared.count);
 
     simulation.available_set(available_near_bytes);
@@ -1470,4 +1591,482 @@ test "a full spared table evicts the oldest entry and a restored mark stays enfo
     daemon.tick(&.{}, 2000);
     try testing.expectEqual(1, simulation.signaled_count(10, .stop));
     try testing.expectEqual(null, simulation.questions.get(1).subjects.get(0).size_bytes_resumed);
+}
+
+test "a process that does not quit is killed at the deadline" {
+    // Process 100 ignores SIGTERM: it stays quitting at deadline - 1 ms, is sent SIGKILL at the
+    // deadline (keeping the note deferred until the next tick observes exit and freed RAM), and
+    // triggers one outcome note with killed_late = 1 and post-kill available percent.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    simulation.get(100).term_ignored = true;
+
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+    try testing.expectEqual(1, daemon.quitting.count);
+
+    daemon.tick(&.{}, 6499); // 1 ms before the 5 s deadline.
+    try testing.expectEqual(0, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    daemon.tick(&.{}, 6500); // Reaches the deadline; SIGKILL sent while memory is still pre-kill.
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(.gone, simulation.get(100).state);
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+    var written: [Daemon.records_max]state_file.Record = undefined;
+    try testing.expectEqual(1, daemon.records_write(&written));
+
+    // Next tick reads freed RAM and sees the process gone: removes entry and sends the note.
+    simulation.available_set(16 * gib);
+    daemon.tick(&.{}, 7000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(1, simulation.notes.get(0).outcomes.killed_late);
+    try testing.expectEqual(12, simulation.notes.get(0).available_percent.?.before);
+    try testing.expectEqual(50, simulation.notes.get(0).available_percent.?.after);
+}
+
+test "a process that grows while quitting is killed at once" {
+    // Growing by growth_bytes_min - 1 waits; one more byte reaches the threshold and sends SIGKILL
+    // before the deadline, without re-pausing the quitting process, and sends the note once gone.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    simulation.get(100).term_ignored = true;
+
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+
+    simulation.grow(100, config_test.growth_bytes_min - 1);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(0, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop)); // Never re-paused.
+    try testing.expectEqual(1, daemon.quitting.count);
+
+    simulation.grow(100, 1);
+    simulation.available_set(available_low_bytes - 100 * mib);
+    daemon.tick(&.{}, 2500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(.gone, simulation.get(100).state);
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    simulation.available_set(16 * gib);
+    daemon.tick(&.{}, 3000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(1, simulation.notes.get(0).outcomes.killed_growing);
+    try testing.expectEqual(12, simulation.notes.get(0).available_percent.?.before);
+    try testing.expectEqual(50, simulation.notes.get(0).available_percent.?.after);
+}
+
+test "a process still exiting after SIGKILL is not killed twice, and its note waits" {
+    // A process stuck in D-state stays alive for an extra tick after SIGKILL: poomd neither
+    // re-sends SIGKILL nor sends the outcome note until it observes the process gone.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    simulation.get(100).term_ignored = true;
+    simulation.get(100).kill_delayed = true;
+
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+    daemon.tick(&.{}, 6500); // Reaches deadline: sends SIGKILL once.
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // Extra tick while still exiting: no second SIGKILL, not re-paused, no note yet.
+    daemon.tick(&.{}, 7000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // Process exits and memory frees: entry removed and outcome note sent with freed RAM.
+    simulation.get(100).state = .gone;
+    simulation.available_set(16 * gib);
+    daemon.tick(&.{}, 7500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(1, simulation.notes.get(0).outcomes.killed_late);
+    try testing.expectEqual(12, simulation.notes.get(0).available_percent.?.before);
+    try testing.expectEqual(50, simulation.notes.get(0).available_percent.?.after);
+}
+
+test "quit signal failures handle gone, retry, and failed SIGCONT" {
+    // SIGTERM failing on a live process keeps it paused; failing on a gone process removes it
+    // without a note; SIGTERM succeeding with SIGCONT failing still tracks to the deadline.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    simulation.get(100).term_ignored = true;
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+
+    // SIGTERM fails while process is still stopped: stays paused, asked again later.
+    simulation.signal_fail_kind = .terminate;
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+    try testing.expectEqual(1, daemon.pauses_count());
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // Next attempt: SIGTERM succeeds, SIGCONT fails: still tracked and killed at deadline.
+    simulation.signal_fail_kind = .@"resume";
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    tick_with(&daemon, reply_from_owner(2, 8), 40_000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .quit } }, 40_500);
+    try testing.expectEqual(0, daemon.pauses_count());
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(1, simulation.signaled_count(100, .terminate));
+    try testing.expectEqual(0, simulation.signaled_count(100, .@"resume"));
+
+    simulation.signal_fail_kind = null;
+    daemon.tick(&.{}, 45_500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+    daemon.tick(&.{}, 46_000);
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(1, simulation.notes.get(0).outcomes.killed_late);
+
+    // SIGTERM failing because the process exited before the answer arrived sends no note.
+    var sim_gone = Simulation.empty;
+    var daemon_gone: Daemon = undefined;
+    try scenario_pause(&sim_gone, &daemon_gone);
+    tick_with(&daemon_gone, reply_from_owner(1, 7), 1000);
+    sim_gone.get(100).state = .gone;
+    tick_with(&daemon_gone, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+    try testing.expectEqual(0, daemon_gone.pauses_count());
+    try testing.expectEqual(0, daemon_gone.quitting.count);
+    try testing.expectEqual(0, sim_gone.notes.count);
+}
+
+test "a full quitting table sends SIGKILL at once" {
+    // Four processes fill the quitting table (pauses_max = 4); answering Quit for a fifth paused
+    // process sends SIGKILL immediately instead of waiting for a slot.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11, 12, 13, 14 }) |pid| {
+        simulation.process_add_named(pid, 1 * gib, "worker");
+        simulation.get(pid).term_ignored = true;
+    }
+    simulation.get(14).state = .stopped;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+    daemon.restore(&.{
+        .{ .quitting = .{ .process = simulation.get(10).process, .deadline_ms = 10_000 } },
+        .{ .quitting = .{ .process = simulation.get(11).process, .deadline_ms = 10_000 } },
+        .{ .quitting = .{ .process = simulation.get(12).process, .deadline_ms = 10_000 } },
+        .{ .quitting = .{ .process = simulation.get(13).process, .deadline_ms = 10_000 } },
+        .{ .paused = .{ .process = simulation.get(14).process, .notification_id = 0 } },
+    }, 1000);
+    try testing.expectEqual(pauses_max, daemon.quitting.count);
+    try testing.expectEqual(1, daemon.pauses_count());
+
+    simulation.available_set(20 * gib);
+    daemon.tick(&.{}, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1500);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 2000);
+    try testing.expectEqual(1, simulation.signaled_count(14, .kill));
+    try testing.expectEqual(0, simulation.signaled_count(14, .terminate));
+    try testing.expectEqual(0, daemon.pauses_count());
+    try testing.expectEqual(pauses_max, daemon.quitting.count);
+}
+
+test "restore handles quitting deadlines across all three ranges without notes" {
+    // Deadlines ahead are tracked (ending without a note); deadlines up to 60 s past kill at once;
+    // deadlines more than 60 s past are dropped untouched and unspared.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11, 12, 13, 14 }) |pid| {
+        simulation.process_add_named(pid, 1 * gib, "node");
+        simulation.get(pid).term_ignored = true;
+    }
+    simulation.get(14).admitted = false;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const now_ms: u64 = 100_000;
+    daemon.restore(&.{
+        .{ .quitting = .{ .process = simulation.get(10).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(11).process, .deadline_ms = now_ms - 60_000 } },
+        .{ .quitting = .{ .process = simulation.get(12).process, .deadline_ms = now_ms - 60_001 } },
+        .{ .quitting = .{ .process = simulation.get(13).process, .deadline_ms = now_ms } },
+        .{ .quitting = .{ .process = simulation.get(14).process, .deadline_ms = now_ms } },
+        .{ .spared = .{ .process = simulation.get(10).process } }, // Quitting wins over spared.
+    }, now_ms);
+
+    try testing.expectEqual(1, daemon.quitting.count); // Only PID 10 (ahead).
+    try testing.expectEqual(0, daemon.spared.count);
+    try testing.expectEqual(1, simulation.signaled_count(11, .kill)); // Exactly 60 s past.
+    try testing.expectEqual(0, simulation.signaled_count(12, .kill)); // 60 001 ms past: untouched.
+    try testing.expectEqual(.running, simulation.get(12).state);
+    try testing.expectEqual(1, simulation.signaled_count(13, .kill)); // Deadline reached now.
+    try testing.expectEqual(0, simulation.signaled_count(14, .kill)); // Unadmitted: untouched.
+
+    // PID 10 hits its restored deadline and is killed without sending a note.
+    simulation.available_set(20 * gib);
+    daemon.tick(&.{}, now_ms + 2000);
+    try testing.expectEqual(1, simulation.signaled_count(10, .kill));
+    try testing.expectEqual(1, daemon.quitting.count);
+    daemon.tick(&.{}, now_ms + 2500);
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+}
+
+test "restore: paused now running and quitting for the same identity leaves spared empty" {
+    // Pass 1 spares a paused-now-running process, so Pass 2 must remove it across all three
+    // quitting deadline ranges: tracked, killed within 60 s, and stale-dropped past 60 s.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11, 12 }) |pid| simulation.process_add_named(pid, 1 * gib, "node");
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const now_ms: u64 = 100_000;
+    daemon.restore(&.{
+        .{ .paused = .{ .process = simulation.get(10).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(11).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(12).process, .notification_id = 0 } },
+        .{ .quitting = .{ .process = simulation.get(10).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(11).process, .deadline_ms = now_ms } },
+        .{ .quitting = .{ .process = simulation.get(12).process, .deadline_ms = now_ms - 60_001 } },
+    }, now_ms);
+
+    try testing.expectEqual(0, daemon.spared.count);
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(10, daemon.quitting.get(0).process.identity.pid);
+    try testing.expectEqual(1, simulation.signaled_count(11, .kill));
+    try testing.expectEqual(0, simulation.signaled_count(12, .kill));
+    try testing.expectEqual(.running, simulation.get(12).state);
+}
+
+test "restore handles failed SIGKILL on full quitting table and expired restore window" {
+    // When SIGKILL fails on restore (either because quitting is full or within the 60 s window),
+    // poomd keeps the quitting table bounded, clears any stale spared mark, and does not crash.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11, 12, 13, 14, 15 }) |pid| simulation.process_add_named(pid, 1 * gib, "node");
+    simulation.signal_fail_kind = .kill;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const now_ms: u64 = 100_000;
+    daemon.restore(&.{
+        .{ .paused = .{ .process = simulation.get(14).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(15).process, .notification_id = 0 } },
+        .{ .quitting = .{ .process = simulation.get(10).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(11).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(12).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(13).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(14).process, .deadline_ms = now_ms + 2000 } },
+        .{ .quitting = .{ .process = simulation.get(15).process, .deadline_ms = now_ms - 1000 } },
+    }, now_ms);
+
+    try testing.expectEqual(pauses_max, daemon.quitting.count);
+    try testing.expectEqual(0, daemon.spared.count);
+    try testing.expectEqual(0, simulation.signaled_count(14, .kill));
+    try testing.expectEqual(0, simulation.signaled_count(15, .kill));
+    try testing.expectEqual(.running, simulation.get(14).state);
+    try testing.expectEqual(.running, simulation.get(15).state);
+}
+
+test "after a group quits, one note states the outcome and the readings" {
+    // Three node processes paused together: 100 quits cleanly, 101 grows while quitting and is
+    // killed immediately, 102 hits the 5 s deadline. One note reports all three outcomes with
+    // before/after RAM percents; unreadable meminfo omits percents.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 100, 101, 102 }) |pid| {
+        simulation.process_add_named(pid, 1 * gib, "node");
+        simulation.get(pid).term_ignored = true;
+    }
+    var config = config_test;
+    config.pauses_per_episode_max = 4;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    for ([_]i32{ 100, 101, 102 }) |pid| simulation.grow(pid, 1 * gib);
+    simulation.available_set(available_low_bytes); // 4 GiB / 32 GiB = 12%.
+    daemon.tick(&.{}, 500);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+    try testing.expectEqual(3, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // 100 exits cleanly; 101 grows by 32 MiB and gets SIGKILL; 102 still waits.
+    simulation.get(100).state = .gone;
+    simulation.grow(101, config.growth_bytes_min);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(2, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // 101 has now exited; 102 still waits before its deadline.
+    daemon.tick(&.{}, 2500);
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // 102 hits the 5 s deadline while RAM is still low; note waits until exit frees RAM.
+    daemon.tick(&.{}, 6500);
+    try testing.expectEqual(1, simulation.signaled_count(102, .kill));
+    try testing.expectEqual(1, daemon.quitting.count);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // Next tick reads post-kill RAM (16 GiB, 50%) and sees 102 gone: sends the single note.
+    simulation.available_set(16 * gib);
+    daemon.tick(&.{}, 7000);
+    try testing.expectEqual(0, daemon.quitting.count);
+    try testing.expectEqual(0, daemon.endings.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    const note = simulation.notes.get(0);
+    try testing.expectEqual(.ended, note.kind);
+    try testing.expectEqualStrings("node", note.name_slice());
+    try testing.expectEqual(1, note.outcomes.quit);
+    try testing.expectEqual(1, note.outcomes.killed_growing);
+    try testing.expectEqual(1, note.outcomes.killed_late);
+    try testing.expectEqual(12, note.available_percent.?.before);
+    try testing.expectEqual(50, note.available_percent.?.after);
+
+    // When /proc/meminfo cannot be read when the last member ends, percents are omitted.
+    var sim_no_mem = Simulation.empty;
+    var daemon_no_mem: Daemon = undefined;
+    try scenario_pause(&sim_no_mem, &daemon_no_mem);
+    tick_with(&daemon_no_mem, reply_from_owner(1, 7), 1000);
+    sim_no_mem.memory_unreadable = true;
+    tick_with(&daemon_no_mem, .{ .action = .{ .notification_id = 7, .answer = .quit } }, 1500);
+    try testing.expectEqual(1, sim_no_mem.notes.count);
+    try testing.expectEqual(null, sim_no_mem.notes.get(0).available_percent);
+}
+
+test "after resume, a note states the mark" {
+    // Resuming a group of two node processes at 2 GiB (mark 4 GiB) and 4 GiB (mark 8 GiB) sends
+    // one note naming the smallest mark (4 GiB).
+    var simulation = Simulation.empty;
+    simulation.process_add_named(100, 3 * gib, "node");
+    simulation.process_add_named(101, 1 * gib, "node");
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib); // 4 GiB -> mark 8 GiB.
+    simulation.grow(101, 1 * gib); // 2 GiB -> mark 4 GiB.
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+
+    try testing.expectEqual(1, simulation.notes.count);
+    const note = simulation.notes.get(0);
+    try testing.expectEqual(.resumed, note.kind);
+    try testing.expectEqualStrings("node", note.name_slice());
+    try testing.expectEqual(2, note.resumed_count);
+    try testing.expectEqual(4 * gib, note.mark_bytes_min);
+}
+
+test "monitor, external actions, gone members, and full endings handle notes" {
+    // Open System Monitor sends no note; external resume and kill send no note; a member already
+    // gone before Quit is not counted in the note; a full endings table skips the extra note.
+    var simulation = Simulation.empty;
+    simulation.process_add_named(100, 1 * gib, "node");
+    simulation.process_add_named(101, 1 * gib, "node");
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.grow(101, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+
+    // Open System Monitor sends no note.
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .monitor } }, 1500);
+    try testing.expectEqual(0, simulation.notes.count);
+
+    // Re-asked; member 101 exits before Quit arrives, so the note counts only member 100.
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    tick_with(&daemon, reply_from_owner(2, 8), 40_000);
+    simulation.get(101).state = .gone;
+    tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .quit } }, 40_500);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(1, simulation.notes.get(0).outcomes.quit);
+
+    // External resume and external kill send no notes.
+    var sim_ext = Simulation.empty;
+    sim_ext.process_add_named(200, 1 * gib, "a");
+    sim_ext.process_add_named(201, 1 * gib, "b");
+    var daemon_ext: Daemon = undefined;
+    daemon_ext.init(&sim_ext, &config_test);
+    sim_ext.available_set(available_near_bytes);
+    daemon_ext.tick(&.{}, 0);
+    sim_ext.grow(200, 1 * gib);
+    sim_ext.grow(201, 1 * gib);
+    sim_ext.available_set(available_low_bytes);
+    daemon_ext.tick(&.{}, 500);
+    sim_ext.get(200).state = .running; // External SIGCONT.
+    sim_ext.get(201).state = .gone; // External SIGKILL.
+    daemon_ext.tick(&.{}, 1000);
+    try testing.expectEqual(0, daemon_ext.pauses_count());
+    try testing.expectEqual(0, sim_ext.notes.count);
+
+    // Full endings table skips the note for an extra group without losing quit tracking.
+    var sim_full = Simulation.empty;
+    for ([_]i32{ 10, 11, 12, 13, 14 }) |pid| {
+        const names = [_][]const u8{ "a", "b", "c", "d", "e" };
+        sim_full.process_add_named(pid, 1 * gib, names[@intCast(pid - 10)]);
+        sim_full.get(pid).state = .stopped;
+        sim_full.get(pid).term_ignored = true;
+    }
+    var daemon_full: Daemon = undefined;
+    daemon_full.init(&sim_full, &config_test);
+    daemon_full.restore(&.{
+        .{ .paused = .{ .process = sim_full.get(10).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = sim_full.get(11).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = sim_full.get(12).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = sim_full.get(13).process, .notification_id = 0 } },
+    }, 0);
+    sim_full.available_set(20 * gib);
+    daemon_full.tick(&.{}, 0);
+    for ([_]u32{ 1, 2, 3, 4 }) |id| {
+        const reply_ms: u64 = @as(u64, id) * 40;
+        tick_with(
+            &daemon_full,
+            reply_from_owner(id, id),
+            reply_ms,
+        );
+        tick_with(
+            &daemon_full,
+            .{ .action = .{ .notification_id = id, .answer = .quit } },
+            reply_ms + 20,
+        );
+    }
+    try testing.expectEqual(pauses_max, daemon_full.endings.count);
+    // Keep all 4 endings occupied while freeing one quitting slot, then quit PID 14: endings is
+    // full (note skipped), yet PID 14 is tracked and killed at its deadline.
+    daemon_full.quitting.get(0).ending_key = 0; // Simulate a multi-member ending still open.
+    _ = daemon_full.quitting.swap_remove(0);
+    sim_full.get(14).state = .running;
+    sim_full.available_set(available_near_bytes);
+    daemon_full.tick(&.{}, 300);
+    sim_full.grow(14, 1 * gib);
+    sim_full.available_set(available_low_bytes);
+    daemon_full.tick(&.{}, 800);
+    const req = sim_full.request_last;
+    tick_with(&daemon_full, reply_from_owner(req, 99), 900);
+    tick_with(&daemon_full, .{ .action = .{ .notification_id = 99, .answer = .quit } }, 1000);
+    try testing.expectEqual(pauses_max, daemon_full.endings.count);
+    try testing.expectEqual(pauses_max, daemon_full.quitting.count);
+    daemon_full.tick(&.{}, 6000);
+    try testing.expectEqual(1, sim_full.signaled_count(14, .kill));
+    try testing.expectEqual(0, sim_full.notes.count);
+    daemon_full.tick(&.{}, 6500);
+    try testing.expectEqual(0, daemon_full.quitting.count);
+    try testing.expectEqual(3, sim_full.notes.count); // Only the 3 completed endings with keys.
 }

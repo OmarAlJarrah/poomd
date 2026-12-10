@@ -9,7 +9,7 @@ const procfs = @import("linux/procfs.zig");
 const Process = @import("linux/process_scan.zig").Process;
 const name_length_max = @import("linux/process_scan.zig").name_length_max;
 
-pub const Answer = enum { kill, @"resume", monitor };
+pub const Answer = enum { quit, @"resume", monitor };
 
 /// The most members one question asks about, matching the daemon's pause table.
 pub const members_max = 16;
@@ -23,14 +23,14 @@ pub const Choice = struct {
 
 /// The buttons for a question about one process, in the order of the answers.
 pub const choices_single = [_]Choice{
-    .{ .answer = .kill, .label = "Kill it" },
+    .{ .answer = .quit, .label = "Quit" },
     .{ .answer = .@"resume", .label = "Resume" },
     .{ .answer = .monitor, .label = "Open System Monitor" },
 };
 
 /// The buttons for a question about a group of more than one process.
 pub const choices_group = [_]Choice{
-    .{ .answer = .kill, .label = "Kill all" },
+    .{ .answer = .quit, .label = "Quit all" },
     .{ .answer = .@"resume", .label = "Resume all" },
     .{ .answer = .monitor, .label = "Open System Monitor" },
 };
@@ -69,6 +69,43 @@ pub const Buffers = struct {
     summary: [summary_length_max + 1]u8,
     body: [body_length_max + 1]u8,
     escaped: [escaped_length_max]u8,
+};
+
+/// How the members of a group answered with Quit ended.
+pub const Outcomes = struct {
+    quit: u32,
+    killed_late: u32,
+    killed_growing: u32,
+
+    pub fn total(outcomes: Outcomes) u32 {
+        return outcomes.quit + outcomes.killed_late + outcomes.killed_growing;
+    }
+};
+
+/// Available RAM whole percent before an answer and after the last member ended.
+pub const Change = struct {
+    before: u32,
+    after: u32,
+};
+
+/// An informational notification with no buttons, sent after an answer takes effect.
+pub const Note = union(enum) {
+    ended: struct {
+        name: []const u8,
+        outcomes: Outcomes,
+        available_percent: ?Change,
+    },
+    resumed: struct {
+        name: []const u8,
+        count: u32,
+        mark_bytes_min: u64,
+    },
+};
+
+pub const NoteBuffers = struct {
+    summary: [note_summary_length_max + 1]u8,
+    body: [note_body_length_max + 1]u8,
+    escaped: [name_escaped_length_max]u8,
 };
 
 /// The summary is plain text. The body is markup to a server that says "body-markup", as
@@ -146,6 +183,51 @@ const body_length_max: usize = members_max * line_member_length_max + (members_m
     line_command_length_max + line_directory_length_max + line_application_length_max +
     line_memory_length_max + line_closing_length_max;
 
+const note_ended_single_quit_summary = "{s} quit";
+const note_ended_single_late_summary = "{s} was killed after 5 s";
+const note_ended_single_growing_summary = "{s} was killed while growing";
+const note_ended_group_summary = "{d} {s} processes ended";
+const note_resumed_single_summary = "Resumed {s}";
+const note_resumed_group_summary = "Resumed {d} {s} processes";
+
+const note_ended_single_quit_body = "{s} quit.";
+const note_ended_single_late_body = "{s} did not quit within 5 s and was killed.";
+const note_ended_single_growing_body = "{s} kept growing while quitting and was killed.";
+const note_ended_group_prefix = "{d} {s} processes ended: ";
+const note_clause_quit = "{d} quit";
+const note_clause_late_one = "1 was killed after 5 s";
+const note_clause_late_many = "{d} were killed after 5 s";
+const note_clause_growing_one = "1 was killed while growing";
+const note_clause_growing_many = "{d} were killed while growing";
+const note_ram_change_format = "\nRAM available went from {d}% to {d}%.";
+const note_resumed_single_body = "Resumed {s}. poomd asks again if it grows past {s}.";
+const note_resumed_group_body =
+    "Resumed {d} {s} processes. poomd asks again if one grows past {s}.";
+
+const note_summary_length_max: usize = @max(
+    note_ended_single_growing_summary.len - "{s}".len + name_length_max,
+    @max(
+        note_ended_group_summary.len - "{d}{s}".len + count_digits_max + name_length_max,
+        note_resumed_group_summary.len - "{d}{s}".len + count_digits_max + name_length_max,
+    ),
+);
+const note_ram_change_length_max: usize = note_ram_change_format.len - "{d}{d}".len +
+    2 * percent_digits_max;
+const note_ended_single_body_max: usize = note_ended_single_growing_body.len - "{s}".len +
+    name_escaped_length_max + note_ram_change_length_max;
+const note_ended_group_body_max: usize = note_ended_group_prefix.len - "{d}{s}".len +
+    count_digits_max + name_escaped_length_max +
+    (note_clause_quit.len - "{d}".len + count_digits_max) + ", ".len +
+    (note_clause_late_many.len - "{d}".len + count_digits_max) + ", ".len +
+    (note_clause_growing_many.len - "{d}".len + count_digits_max) + ".".len +
+    note_ram_change_length_max;
+const note_resumed_body_max: usize = note_resumed_group_body.len - "{d}{s}{s}".len +
+    count_digits_max + name_escaped_length_max + size_length_max;
+const note_body_length_max: usize = @max(
+    note_ended_single_body_max,
+    @max(note_ended_group_body_max, note_resumed_body_max),
+);
+
 comptime {
     // One button for each answer, in the order of the answers, for both single and group menus.
     for ([_][]const Choice{ &choices_single, &choices_group }) |menu| {
@@ -155,6 +237,17 @@ comptime {
     assert(size_length_max >= "1023 MiB".len);
     assert(span_length_max >= "0.1".len);
     assert(pid_digits_max == 10);
+    assert(note_ended_single_growing_summary.len >= note_ended_single_late_summary.len);
+    assert(note_ended_single_late_summary.len >= note_ended_single_quit_summary.len);
+    assert(note_resumed_group_summary.len >= note_resumed_single_summary.len);
+    assert(note_ended_single_growing_body.len >= note_ended_single_late_body.len);
+    assert(note_ended_single_late_body.len >= note_ended_single_quit_body.len);
+    assert(note_clause_late_many.len - "{d}".len + count_digits_max >= note_clause_late_one.len);
+    assert(
+        note_clause_growing_many.len - "{d}".len + count_digits_max >=
+            note_clause_growing_one.len,
+    );
+    assert(note_resumed_group_body.len >= note_resumed_single_body.len);
 }
 
 /// The answer a button's key gives, or null for another key, such as the server's "default".
@@ -339,9 +432,236 @@ fn member_line_write(
     return line;
 }
 
+/// The note's text after an answer takes effect, into `buffers`.
+pub fn note_write(note: *const Note, buffers: *NoteBuffers) Text {
+    const text = switch (note.*) {
+        .ended => |ended| note_ended_write(
+            ended.name,
+            ended.outcomes,
+            ended.available_percent,
+            buffers,
+        ),
+        .resumed => |resumed| note_resumed_write(
+            resumed.name,
+            resumed.count,
+            resumed.mark_bytes_min,
+            buffers,
+        ),
+    };
+    assert(text.summary.len > 0);
+    assert(text.body.len > 0);
+    return text;
+}
+
+fn note_ended_write(
+    name: []const u8,
+    outcomes: Outcomes,
+    percent_change: ?Change,
+    buffers: *NoteBuffers,
+) Text {
+    const total = outcomes.total();
+    assert(name.len > 0);
+    assert(name.len <= name_length_max);
+    assert(total > 0);
+    assert(total <= members_max);
+
+    const name_escaped = markup_escape(name, &buffers.escaped);
+    var summary: [:0]const u8 = undefined;
+    var length: usize = 0;
+    if (total == 1) {
+        const single = note_ended_single_write(.{
+            .name = name,
+            .name_escaped = name_escaped,
+            .outcomes = outcomes,
+            .buffers = buffers,
+        });
+        summary = single.summary;
+        length = single.body_length;
+    } else {
+        summary = std.mem.printSentinel(
+            &buffers.summary,
+            note_ended_group_summary,
+            .{ total, name },
+            0,
+        ) catch unreachable;
+        length = note_ended_group_body_write(name_escaped, outcomes, &buffers.body);
+    }
+    if (percent_change) |change| {
+        assert(change.before <= 100);
+        assert(change.after <= 100);
+        const tail = std.fmt.bufPrint(
+            buffers.body[length..],
+            note_ram_change_format,
+            .{ change.before, change.after },
+        ) catch unreachable;
+        length += tail.len;
+    }
+    assert(length <= note_body_length_max);
+    buffers.body[length] = 0;
+    return .{ .summary = summary, .body = buffers.body[0..length :0] };
+}
+
+const EndedSingle = struct {
+    name: []const u8,
+    name_escaped: []const u8,
+    outcomes: Outcomes,
+    buffers: *NoteBuffers,
+};
+
+fn note_ended_single_write(
+    options: EndedSingle,
+) struct { summary: [:0]const u8, body_length: usize } {
+    assert(options.outcomes.total() == 1);
+    if (options.outcomes.quit == 1) {
+        const summary = std.mem.printSentinel(
+            &options.buffers.summary,
+            note_ended_single_quit_summary,
+            .{options.name},
+            0,
+        ) catch unreachable;
+        const body = std.fmt.bufPrint(
+            &options.buffers.body,
+            note_ended_single_quit_body,
+            .{options.name_escaped},
+        ) catch unreachable;
+        return .{ .summary = summary, .body_length = body.len };
+    }
+    if (options.outcomes.killed_late == 1) {
+        const summary = std.mem.printSentinel(
+            &options.buffers.summary,
+            note_ended_single_late_summary,
+            .{options.name},
+            0,
+        ) catch unreachable;
+        const body = std.fmt.bufPrint(
+            &options.buffers.body,
+            note_ended_single_late_body,
+            .{options.name_escaped},
+        ) catch unreachable;
+        return .{ .summary = summary, .body_length = body.len };
+    }
+    assert(options.outcomes.killed_growing == 1);
+    const summary = std.mem.printSentinel(
+        &options.buffers.summary,
+        note_ended_single_growing_summary,
+        .{options.name},
+        0,
+    ) catch unreachable;
+    const body = std.fmt.bufPrint(
+        &options.buffers.body,
+        note_ended_single_growing_body,
+        .{options.name_escaped},
+    ) catch unreachable;
+    return .{ .summary = summary, .body_length = body.len };
+}
+
+fn note_ended_group_body_write(
+    name_escaped: []const u8,
+    outcomes: Outcomes,
+    buffer: []u8,
+) usize {
+    const total = outcomes.total();
+    assert(total > 1);
+    assert(total <= members_max);
+    var length = (std.fmt.bufPrint(
+        buffer,
+        note_ended_group_prefix,
+        .{ total, name_escaped },
+    ) catch unreachable).len;
+    var clauses: u32 = 0;
+    if (outcomes.quit > 0) {
+        length += (std.fmt.bufPrint(
+            buffer[length..],
+            note_clause_quit,
+            .{outcomes.quit},
+        ) catch unreachable).len;
+        clauses += 1;
+    }
+    if (outcomes.killed_late > 0) {
+        if (clauses > 0) length += slice_append(buffer[length..], ", ");
+        if (outcomes.killed_late == 1) {
+            length += slice_append(buffer[length..], note_clause_late_one);
+        } else {
+            length += (std.fmt.bufPrint(
+                buffer[length..],
+                note_clause_late_many,
+                .{outcomes.killed_late},
+            ) catch unreachable).len;
+        }
+        clauses += 1;
+    }
+    if (outcomes.killed_growing > 0) {
+        if (clauses > 0) length += slice_append(buffer[length..], ", ");
+        if (outcomes.killed_growing == 1) {
+            length += slice_append(buffer[length..], note_clause_growing_one);
+        } else {
+            length += (std.fmt.bufPrint(
+                buffer[length..],
+                note_clause_growing_many,
+                .{outcomes.killed_growing},
+            ) catch unreachable).len;
+        }
+        clauses += 1;
+    }
+    assert(clauses > 0);
+    length += slice_append(buffer[length..], ".");
+    return length;
+}
+
+fn note_resumed_write(
+    name: []const u8,
+    count: u32,
+    mark_bytes_min: u64,
+    buffers: *NoteBuffers,
+) Text {
+    assert(name.len > 0);
+    assert(name.len <= name_length_max);
+    assert(count > 0);
+    assert(count <= members_max);
+
+    const name_escaped = markup_escape(name, &buffers.escaped);
+    var mark_buffer: [size_length_max]u8 = undefined;
+    const mark = size_format(mark_bytes_min, &mark_buffer);
+    if (count == 1) {
+        const summary = std.mem.printSentinel(
+            &buffers.summary,
+            note_resumed_single_summary,
+            .{name},
+            0,
+        ) catch unreachable;
+        const body = std.mem.printSentinel(
+            &buffers.body,
+            note_resumed_single_body,
+            .{ name_escaped, mark },
+            0,
+        ) catch unreachable;
+        return .{ .summary = summary, .body = body };
+    }
+    const summary = std.mem.printSentinel(
+        &buffers.summary,
+        note_resumed_group_summary,
+        .{ count, name },
+        0,
+    ) catch unreachable;
+    const body = std.mem.printSentinel(
+        &buffers.body,
+        note_resumed_group_body,
+        .{ count, name_escaped, mark },
+        0,
+    ) catch unreachable;
+    return .{ .summary = summary, .body = body };
+}
+
+fn slice_append(output: []u8, text: []const u8) usize {
+    assert(text.len <= output.len);
+    @memcpy(output[0..text.len], text);
+    return text.len;
+}
+
 /// `text` with the characters that markup reads as its own, '&', '<' and '>', as entities.
-fn markup_escape(text: []const u8, buffer: *[escaped_length_max]u8) []const u8 {
+fn markup_escape(text: []const u8, buffer: []u8) []const u8 {
     assert(text.len <= field_length_max);
+    assert(buffer.len >= text.len * entity_length_max);
     var length: usize = 0;
     for (text) |character| {
         const entity: []const u8 = switch (character) {
@@ -359,7 +679,7 @@ fn markup_escape(text: []const u8, buffer: *[escaped_length_max]u8) []const u8 {
         length += entity.len;
     }
     assert(length >= text.len);
-    assert(length <= escaped_length_max);
+    assert(length <= buffer.len);
     return buffer[0..length];
 }
 
@@ -400,7 +720,7 @@ fn span_tenths(within_ms: u64) struct { whole: u64, tenth: u64 } {
 }
 
 /// Available RAM as a whole percent of total RAM, rounded down.
-fn available_percent(memory: procfs.Memory) u32 {
+pub fn available_percent(memory: procfs.Memory) u32 {
     assert(memory.ram_bytes_total > 0);
     assert(memory.ram_bytes_available <= memory.ram_bytes_total);
     const scaled = @as(u128, memory.ram_bytes_available) * 100;
@@ -410,12 +730,13 @@ fn available_percent(memory: procfs.Memory) u32 {
 }
 
 test answer_parse {
-    try std.testing.expectEqual(.kill, answer_parse("kill").?);
+    try std.testing.expectEqual(.quit, answer_parse("quit").?);
     try std.testing.expectEqual(.@"resume", answer_parse("resume").?);
     try std.testing.expectEqual(.monitor, answer_parse("monitor").?);
-    // Negative space: the server's default action, another case, and nothing.
+    // Negative space: the old key, the server's default action, another case, and nothing.
+    try std.testing.expectEqual(null, answer_parse("kill"));
     try std.testing.expectEqual(null, answer_parse("default"));
-    try std.testing.expectEqual(null, answer_parse("Kill"));
+    try std.testing.expectEqual(null, answer_parse("Quit"));
     try std.testing.expectEqual(null, answer_parse(""));
 }
 
@@ -647,4 +968,121 @@ test size_format {
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.expected, size_format(case.bytes, &buffer));
     }
+}
+
+test note_write {
+    // Outcome notes cover single and grouped endings across all outcome combinations, with and
+    // without RAM readings, and resume notes state the smallest doubling mark.
+    var buffers: NoteBuffers = undefined;
+
+    const single_quit = note_write(&.{ .ended = .{
+        .name = "node",
+        .outcomes = .{ .quit = 1, .killed_late = 0, .killed_growing = 0 },
+        .available_percent = .{ .before = 6, .after = 30 },
+    } }, &buffers);
+    try std.testing.expectEqualStrings("node quit", single_quit.summary);
+    try std.testing.expectEqualStrings(
+        "node quit.\nRAM available went from 6% to 30%.",
+        single_quit.body,
+    );
+
+    const single_late = note_write(&.{ .ended = .{
+        .name = "node",
+        .outcomes = .{ .quit = 0, .killed_late = 1, .killed_growing = 0 },
+        .available_percent = null,
+    } }, &buffers);
+    try std.testing.expectEqualStrings("node was killed after 5 s", single_late.summary);
+    try std.testing.expectEqualStrings(
+        "node did not quit within 5 s and was killed.",
+        single_late.body,
+    );
+
+    const single_growing = note_write(&.{ .ended = .{
+        .name = "node",
+        .outcomes = .{ .quit = 0, .killed_late = 0, .killed_growing = 1 },
+        .available_percent = .{ .before = 10, .after = 25 },
+    } }, &buffers);
+    try std.testing.expectEqualStrings("node was killed while growing", single_growing.summary);
+    try std.testing.expectEqualStrings(
+        "node kept growing while quitting and was killed.\nRAM available went from 10% to 25%.",
+        single_growing.body,
+    );
+
+    const group_mixed = note_write(&.{ .ended = .{
+        .name = "node",
+        .outcomes = .{ .quit = 2, .killed_late = 1, .killed_growing = 0 },
+        .available_percent = .{ .before = 6, .after = 30 },
+    } }, &buffers);
+    try std.testing.expectEqualStrings("3 node processes ended", group_mixed.summary);
+    try std.testing.expectEqualStrings(
+        "3 node processes ended: 2 quit, 1 was killed after 5 s.\n" ++
+            "RAM available went from 6% to 30%.",
+        group_mixed.body,
+    );
+
+    const group_all_kinds = note_write(&.{ .ended = .{
+        .name = "worker",
+        .outcomes = .{ .quit = 1, .killed_late = 2, .killed_growing = 3 },
+        .available_percent = null,
+    } }, &buffers);
+    try std.testing.expectEqualStrings("6 worker processes ended", group_all_kinds.summary);
+    try std.testing.expectEqualStrings(
+        "6 worker processes ended: 1 quit, 2 were killed after 5 s, 3 were killed while growing.",
+        group_all_kinds.body,
+    );
+
+    const group_killed_only = note_write(&.{ .ended = .{
+        .name = "worker",
+        .outcomes = .{ .quit = 0, .killed_late = 1, .killed_growing = 1 },
+        .available_percent = null,
+    } }, &buffers);
+    try std.testing.expectEqualStrings(
+        "2 worker processes ended: 1 was killed after 5 s, 1 was killed while growing.",
+        group_killed_only.body,
+    );
+
+    // Resume notes state the mark for one process or the smallest mark for a group.
+    const mark_bytes_8_2 = 8 * gib + (2 * gib + 9) / 10;
+    const resumed_one = note_write(&.{ .resumed = .{
+        .name = "node",
+        .count = 1,
+        .mark_bytes_min = mark_bytes_8_2,
+    } }, &buffers);
+    try std.testing.expectEqualStrings("Resumed node", resumed_one.summary);
+    try std.testing.expectEqualStrings(
+        "Resumed node. poomd asks again if it grows past 8.2 GiB.",
+        resumed_one.body,
+    );
+
+    const resumed_group = note_write(&.{ .resumed = .{
+        .name = "<b>&x</b>",
+        .count = 3,
+        .mark_bytes_min = 4 * gib,
+    } }, &buffers);
+    try std.testing.expectEqualStrings("Resumed 3 <b>&x</b> processes", resumed_group.summary);
+    try std.testing.expectEqualStrings(
+        "Resumed 3 &lt;b&gt;&amp;x&lt;/b&gt; processes. " ++
+            "poomd asks again if one grows past 4.0 GiB.",
+        resumed_group.body,
+    );
+
+    // Worst-case lengths with maximum escaping, counts, percents, and saturated mark fit.
+    const longest_ended = note_write(&.{ .ended = .{
+        .name = "&&&&&&&&&&&&&&&",
+        .outcomes = .{ .quit = 10, .killed_late = 3, .killed_growing = 3 },
+        .available_percent = .{ .before = 100, .after = 100 },
+    } }, &buffers);
+    try std.testing.expectEqualStrings("16 &&&&&&&&&&&&&&& processes ended", longest_ended.summary);
+    try std.testing.expectEqual(name_length_max, std.mem.count(u8, longest_ended.body, "&amp;"));
+
+    const longest_resumed = note_write(&.{ .resumed = .{
+        .name = "&&&&&&&&&&&&&&&",
+        .count = members_max,
+        .mark_bytes_min = std.math.maxInt(u64),
+    } }, &buffers);
+    try std.testing.expectEqualStrings(
+        "Resumed 16 &&&&&&&&&&&&&&& processes",
+        longest_resumed.summary,
+    );
+    try std.testing.expectEqual(name_length_max, std.mem.count(u8, longest_resumed.body, "&amp;"));
 }

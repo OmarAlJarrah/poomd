@@ -5,7 +5,7 @@
 //! window, the last 10 s at most, and with it every other that grew at least half as much; then
 //! the next ones while memory still falls: a greedy choice, at most `pauses_per_episode_max`
 //! times an episode. A paused process keeps its memory but takes no more, which leaves time to
-//! answer the notification: Kill it, Resume, or Open System Monitor.
+//! answer the notification: Quit, Resume, or Open System Monitor.
 //!
 //! The desktop comes first. poomd acts while RAM is still free, before the desktop is swapped
 //! out, and never pauses the desktop itself: only processes in the user manager's app.slice and
@@ -20,9 +20,10 @@
 //! every process on the system, kernel threads included, then a pinned /proc/PID directory
 //! descriptor and the cgroup, status and stat files of those in app.slice and background.slice,
 //! two reads a file. When sending a question, each paused member adds reads of /proc/PID/cmdline
-//! (once stopped), /proc/PID/cwd, /proc/PID/cgroup and /proc/PID/stat. Each of the two scan
-//! tables takes 192 KiB: 4096 processes of 40 bytes, and beside each its size when the window
-//! started.
+//! (once stopped), /proc/PID/cwd, /proc/PID/cgroup and /proc/PID/stat. Each quitting process adds
+//! one read of /proc/PID/stat and /proc/PID/status a check for at most 5 s; an outcome note reuses
+//! the check's meminfo reading. Each of the two scan tables takes 192 KiB: 4096 processes of 40
+//! bytes, and beside each its size when the window started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with
@@ -286,8 +287,9 @@ fn state_restore() void {
     const paths = state_file.Paths{ .path = state_path, .path_unreadable = state_path_unreadable };
     const count = state_file.load(paths, &records);
     assert(count <= records.len);
-    daemon.restore(records[0..count]);
-    assert(daemon.pauses_count() + daemon.spared.count <= count); // Restored only what was there.
+    daemon.restore(records[0..count], clock.monotonic_ms());
+    // Restored only what was there.
+    assert(daemon.pauses_count() + daemon.quitting.count + daemon.spared.count <= count);
 }
 
 fn state_save() void {

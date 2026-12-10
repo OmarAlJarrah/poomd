@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 const usage =
     \\usage: integration-notifications KEY REPLY_DELAY_MS PRESS_AFTER_MS
     \\Serves org.freedesktop.Notifications on DBUS_SESSION_BUS_ADDRESS. It answers each Notify
-    \\REPLY_DELAY_MS late, then presses the button KEY (kill, resume or monitor) PRESS_AFTER_MS
+    \\REPLY_DELAY_MS late, then presses the button KEY (quit, resume or monitor) PRESS_AFTER_MS
     \\after that; KEY "none" presses nothing.
     \\
 ;
@@ -459,16 +459,16 @@ fn info(comptime format: []const u8, args: anytype) void {
 
 test settings_parse {
     // A key and two delays, each from 0 to ten minutes; "none" presses nothing.
-    const settings = settings_parse(&.{ "server", "kill", "0", "3000" }).?;
-    try std.testing.expectEqualStrings("kill", std.mem.span(settings.key.?));
+    const settings = settings_parse(&.{ "server", "quit", "0", "3000" }).?;
+    try std.testing.expectEqualStrings("quit", std.mem.span(settings.key.?));
     try std.testing.expectEqual(0, settings.reply_delay_ms);
     try std.testing.expectEqual(3000, settings.press_after_ms);
     try std.testing.expectEqual(null, settings_parse(&.{ "server", "none", "30000", "0" }).?.key);
     try std.testing.expect(settings_parse(&.{ "server", "resume", "600000", "600000" }) != null);
     try std.testing.expectEqual(null, settings_parse(&.{ "server", "resume", "600001", "0" }));
     try std.testing.expectEqual(null, settings_parse(&.{ "server", "", "0", "0" }));
-    try std.testing.expectEqual(null, settings_parse(&.{ "server", "kill", "-1", "0" }));
-    try std.testing.expectEqual(null, settings_parse(&.{ "server", "kill", "0" }));
+    try std.testing.expectEqual(null, settings_parse(&.{ "server", "quit", "-1", "0" }));
+    try std.testing.expectEqual(null, settings_parse(&.{ "server", "quit", "0" }));
 }
 
 test Schedule {

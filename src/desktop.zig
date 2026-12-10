@@ -93,15 +93,18 @@ pub const Desktop = struct {
     home: ?[]const u8,
     describe_buffers: [question.members_max]process_describe.Buffers,
     question_buffers: question.Buffers,
+    note_buffers: question.NoteBuffers,
 
     pub const effects = EffectsType(Desktop){
         .memory_read = memory_read,
         .processes_scan = processes_scan,
         .process_state = process_state,
+        .process_size = process_size,
         .process_admitted = process_admitted,
         .process_signal = process_signal,
         .question_send = question_send,
         .question_close = question_close,
+        .note_send = note_send,
         .monitor_open = monitor_open,
     };
 
@@ -210,6 +213,12 @@ pub const Desktop = struct {
         return process.state_of(identity);
     }
 
+    fn process_size(desktop: *Desktop, identity: process.Identity) ?u64 {
+        assert(identity.pid > 0);
+        assert(identity.pid != desktop.filter.pid_own);
+        return process.size_of(identity);
+    }
+
     /// The identity comes from the state file, and may name poomd itself, which the filter
     /// never admits.
     fn process_admitted(desktop: *Desktop, identity: process.Identity) bool {
@@ -284,6 +293,25 @@ pub const Desktop = struct {
         assert(notification_id > 0); // The server reserves 0 for none.
         if (!desktop.client.close_send(notification_id)) {
             log.info("could not close notification {d}", .{notification_id});
+        }
+    }
+
+    fn note_send(desktop: *Desktop, note: *const question.Note) void {
+        const text = question.note_write(note, &desktop.note_buffers);
+        assert(text.summary.len > 0);
+        assert(text.body.len > 0);
+        const notification = notifications.Notification{
+            .application = "poomd",
+            .replaces_id = 0,
+            .icon = "dialog-information",
+            .summary = text.summary,
+            .body = text.body,
+            .actions = &.{},
+            .urgency = .normal,
+            .expire_timeout_ms = -1,
+        };
+        if (!desktop.client.notify_post(&notification)) {
+            log.info("could not send note: {s}", .{text.summary});
         }
     }
 
