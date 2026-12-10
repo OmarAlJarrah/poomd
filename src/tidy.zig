@@ -4,7 +4,9 @@
 //!
 //! It runs from the repository's root, where build.zig points it, and reads the files there.
 //! It also checks that main.zig's test block imports every file, since Zig compiles the tests
-//! of the files it reaches, and a file left out would lose its tests without a word.
+//! of the files it reaches, and a file left out would lose its tests without a word. Its second
+//! test holds each rule to a violation planted on purpose, in testdata/tidy-planted.zig or, for
+//! the two that file does not hold, in the test itself.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -37,11 +39,97 @@ const allocation_markers = [_][]const u8{
 
 const assertion_marker = "assert" ++ "(";
 
+/// The file that breaks tidy's rules on purpose, but for the two plants the test adds itself.
+const plant_path = "testdata/tidy-planted.zig";
+/// Ends each planted line, before the name of the finding that the line must draw.
+const plant_marker = "draws: ";
+const findings_max = 16;
+
+/// The rules tidy checks. Each has a plant, a violation its second test must find, so that a
+/// rule that stopped recognizing anything fails that test instead of passing a clean tree.
+const Rule = enum {
+    file_name,
+    file_utf8,
+    file_imported,
+    line_columns,
+    debt,
+    allocation,
+    comment_spaced,
+    function_name,
+    function_lines,
+    function_end,
+    assertion_density,
+
+    fn text(rule: Rule) []const u8 {
+        return switch (rule) {
+            .file_name => "file names are snake_case",
+            .file_utf8 => "files are UTF-8",
+            .file_imported => "main.zig's test block imports every file, or its tests never run",
+            .line_columns => "lines have 100 columns at most",
+            .debt => "no technical debt: do it now, or not at all",
+            .allocation => "poomd allocates no memory dynamically",
+            .comment_spaced => "comments have a space after the slashes",
+            .function_name => "function names are snake_case, or TitleCase ending in Type",
+            .function_lines => "functions have 70 lines at most",
+            .function_end => "tidy finds no end to this function: its brace is not at its indent",
+            .assertion_density => "two assertions a function on average, across production code",
+        };
+    }
+};
+
+/// A rule broken at a line of a file, or at line 0 for the file as a whole.
+const Finding = struct {
+    line_number: u32,
+    rule: Rule,
+};
+
+const Findings = struct {
+    list: [findings_max]Finding,
+    count: u32,
+
+    const empty = Findings{ .list = undefined, .count = 0 };
+
+    fn add(findings: *Findings, finding: Finding) void {
+        assert(findings.count < findings_max);
+        assert(finding.line_number <= lines_max);
+        findings.list[findings.count] = finding;
+        findings.count += 1;
+    }
+
+    fn contains(findings: *const Findings, finding: Finding) bool {
+        for (findings.list[0..findings.count]) |kept| {
+            if (std.meta.eql(kept, finding)) return true;
+        }
+        return false;
+    }
+};
+
 const Totals = struct {
     files: u32,
     functions: u32,
     assertions: u32,
     problems: u32,
+    /// Where the findings are kept instead of printed, for the test of the plants.
+    findings: ?*Findings,
+
+    const empty = Totals{
+        .files = 0,
+        .functions = 0,
+        .assertions = 0,
+        .problems = 0,
+        .findings = null,
+    };
+
+    /// Counts a problem, and keeps it when the findings are kept: false when they are not, and
+    /// the caller prints it.
+    fn problem_add(totals: *Totals, finding: Finding) bool {
+        const problems_before = totals.problems;
+        totals.problems += 1;
+        assert(totals.problems > problems_before);
+        const findings = totals.findings orelse return false;
+        findings.add(finding);
+        return true;
+    }
 };
 
 /// What a file is, which decides the rules that apply to it.
@@ -92,10 +180,7 @@ const Functions = struct {
         const indent: u32 = @intCast(line.len - trimmed.len);
         if (function_starts(trimmed)) {
             const name = function_name(trimmed);
-            if (!function_name_valid(name)) {
-                const rule = "function names are snake_case, or TitleCase ending in Type";
-                path_report(path, line_number, rule, totals);
-            }
+            if (!function_name_valid(name)) path_report(path, line_number, .function_name, totals);
             if (function_ends_on_its_line(trimmed)) return;
             if (functions.count == functions_open_max) return error.FunctionsTooDeep;
             functions.open[functions.count] = .{
@@ -115,7 +200,7 @@ const Functions = struct {
 
         const function_lines = line_number - open.line_number + 1;
         if (function_lines > function_lines_max) {
-            path_report(path, open.line_number, "functions have 70 lines at most", totals);
+            path_report(path, open.line_number, .function_lines, totals);
         }
         if (!density_counted) return;
         if (function_lines > function_lines_trivial_max) totals.functions += 1;
@@ -125,7 +210,7 @@ const Functions = struct {
 test "tidy: TigerStyle's mechanical rules hold" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    var totals = Totals{ .files = 0, .functions = 0, .assertions = 0, .problems = 0 };
+    var totals = Totals.empty;
 
     const root = std.Io.Dir.cwd();
     try file_check(io, gpa, root, .{ .directory = "", .name = "build.zig" }, &totals);
@@ -145,15 +230,50 @@ test "tidy: TigerStyle's mechanical rules hold" {
         try file_imported_check(gpa, main_text, path, &totals);
     } else return error.TooManyFiles;
 
-    // TigerStyle asks for two assertions a function on average, across the code.
-    if (totals.assertions < assertions_per_function_min * totals.functions) {
-        std.debug.print("tidy: {d} assertions for {d} functions, under {d} a function\n", .{
-            totals.assertions, totals.functions, assertions_per_function_min,
-        });
-        totals.problems += 1;
-    }
+    density_check(&totals);
     assert(totals.files > 1);
     try std.testing.expectEqual(0, totals.problems);
+}
+
+test "tidy: each rule draws the finding planted for it, and no other" {
+    // A rule that stopped recognizing anything would leave the tree clean, and pass. So each rule
+    // is broken on purpose, most on a line of the plant file that names the finding it must draw,
+    // and tidy must find exactly those.
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const limit = std.Io.Limit.limited(file_bytes_max);
+    const plants = try std.Io.Dir.cwd().readFileAlloc(io, plant_path, gpa, limit);
+    defer gpa.free(plants);
+    // The plant file stays valid UTF-8, as every file of the repository does, so the line that
+    // is not is added here.
+    const text = try std.mem.concat(gpa, u8, &.{ plants, "// \xff draws: file_utf8\n" });
+    defer gpa.free(text);
+
+    var found = Findings.empty;
+    var totals = Totals.empty;
+    totals.findings = &found;
+    const path = Path{ .directory = "testdata/", .name = std.fs.path.basename(plant_path) };
+    try text_check(path, text, &totals);
+    try file_imported_check(gpa, "", path, &totals);
+    density_check(&totals);
+
+    // The file as a whole draws three: its name has a hyphen, main.zig's text is empty here, and
+    // its one long function holds one assertion where two are due.
+    var planted = Findings.empty;
+    planted.add(.{ .line_number = 0, .rule = .file_name });
+    planted.add(.{ .line_number = 0, .rule = .file_imported });
+    planted.add(.{ .line_number = 0, .rule = .assertion_density });
+    try planted_findings(text, &planted);
+
+    // Each rule has its plant, so that a new rule comes with one.
+    for (std.enums.values(Rule)) |rule| {
+        for (planted.list[0..planted.count]) |finding| {
+            if (finding.rule == rule) break;
+        } else return error.RuleNotPlanted;
+    }
+    for (planted.list[0..planted.count]) |finding| try std.testing.expect(found.contains(finding));
+    for (found.list[0..found.count]) |finding| try std.testing.expect(planted.contains(finding));
+    try std.testing.expectEqual(planted.count, totals.problems);
 }
 
 fn file_check(
@@ -164,16 +284,20 @@ fn file_check(
     totals: *Totals,
 ) !void {
     assert(path.name.len > 0);
+    const basename = std.fs.path.basename(path.name);
+    const text = try directory.readFileAlloc(io, basename, gpa, .limited(file_bytes_max));
+    defer gpa.free(text);
+    try text_check(path, text, totals);
+}
+
+/// The rules that `path`'s name and its `text` break, if any.
+fn text_check(path: Path, text: []const u8, totals: *Totals) !void {
+    assert(path.name.len > 0);
     const problems_before = totals.problems;
     totals.files += 1;
     assert(totals.files <= files_max + 1); // build.zig, and the files of src.
     const basename = std.fs.path.basename(path.name);
-    if (!name_snake_case(basename)) {
-        path_report(path, 0, "file names are snake_case", totals);
-    }
-
-    const text = try directory.readFileAlloc(io, basename, gpa, .limited(file_bytes_max));
-    defer gpa.free(text);
+    if (!name_snake_case(basename)) path_report(path, 0, .file_name, totals);
 
     const kind = FileKind.of(path.name);
     // Assertion density is for production code, up to its tests and their helpers.
@@ -191,8 +315,7 @@ fn file_check(
     } else return error.FileTooLong;
 
     if (functions.count > 0) {
-        const rule = "tidy finds no end to this function: its brace is not at its indent";
-        path_report(path, functions.open[0].line_number, rule, totals);
+        path_report(path, functions.open[0].line_number, .function_end, totals);
     }
     assert(totals.problems >= problems_before);
 }
@@ -211,9 +334,19 @@ fn file_imported_check(
     const import_line = try std.fmt.allocPrint(gpa, "    _ = @import(\"{s}\");\n", .{path.name});
     defer gpa.free(import_line);
     if (std.mem.indexOf(u8, main_text, import_line) == null) {
-        const rule = "main.zig's test block imports every file, or its tests never run";
-        path_report(path, 0, rule, totals);
+        path_report(path, 0, .file_imported, totals);
     }
+}
+
+/// TigerStyle asks for two assertions a function on average, across production code.
+fn density_check(totals: *Totals) void {
+    assert(totals.files > 0);
+    if (totals.assertions >= assertions_per_function_min * totals.functions) return;
+    const finding = Finding{ .line_number = 0, .rule = .assertion_density };
+    if (totals.problem_add(finding)) return;
+    std.debug.print("tidy: {d} assertions for {d} functions, under {d} a function\n", .{
+        totals.assertions, totals.functions, assertions_per_function_min,
+    });
 }
 
 const Path = struct {
@@ -233,27 +366,25 @@ fn line_check(
     assert(std.mem.indexOfScalar(u8, line, '\n') == null);
 
     const columns = std.unicode.utf8CountCodepoints(line) catch {
-        path_report(path, line_number, "files are UTF-8", totals);
+        path_report(path, line_number, .file_utf8, totals);
         return;
     };
     assert(columns <= line.len); // A codepoint takes one byte at least.
-    if (columns > line_columns_max) {
-        path_report(path, line_number, "lines have 100 columns at most", totals);
-    }
+    if (columns > line_columns_max) path_report(path, line_number, .line_columns, totals);
     for (debt_markers) |marker| {
         if (std.mem.indexOf(u8, line, marker) != null) {
-            path_report(path, line_number, "no technical debt: do it now, or not at all", totals);
+            path_report(path, line_number, .debt, totals);
         }
     }
     if (!allocation_allowed) {
         for (allocation_markers) |marker| {
             if (std.mem.indexOf(u8, line, marker) != null) {
-                path_report(path, line_number, "poomd allocates no memory dynamically", totals);
+                path_report(path, line_number, .allocation, totals);
             }
         }
     }
     if (!comments_spaced(std.mem.trimStart(u8, line, " "))) {
-        path_report(path, line_number, "comments have a space after the slashes", totals);
+        path_report(path, line_number, .comment_spaced, totals);
     }
 }
 
@@ -384,11 +515,29 @@ fn comment_spaced(trimmed: []const u8) bool {
     return rest[0] == ' ';
 }
 
-fn path_report(path: Path, line_number: u32, rule: []const u8, totals: *Totals) void {
-    assert(rule.len > 0);
+fn path_report(path: Path, line_number: u32, rule: Rule, totals: *Totals) void {
+    assert(path.name.len > 0);
     assert(line_number <= lines_max);
-    std.debug.print("{s}{s}:{d}: {s}\n", .{ path.directory, path.name, line_number, rule });
-    totals.problems += 1;
+    if (totals.problem_add(.{ .line_number = line_number, .rule = rule })) return;
+    const location = .{ path.directory, path.name, line_number, rule.text() };
+    std.debug.print("{s}{s}:{d}: {s}\n", location);
+}
+
+/// The findings that the lines of `text` say they draw: a line holding `plant_marker` and a
+/// rule's name must draw that rule's finding.
+fn planted_findings(text: []const u8, planted: *Findings) !void {
+    assert(text.len > 0);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var line_number: u32 = 0;
+    for (0..lines_max + 1) |_| {
+        const line = lines.next() orelse break;
+        line_number += 1;
+        const index = std.mem.indexOf(u8, line, plant_marker) orelse continue;
+        const name = std.mem.trimEnd(u8, line[index + plant_marker.len ..], " ");
+        const rule = std.meta.stringToEnum(Rule, name) orelse return error.PlantNamesNoRule;
+        planted.add(.{ .line_number = line_number, .rule = rule });
+    } else return error.FileTooLong;
+    assert(line_number > 0);
 }
 
 test function_starts {

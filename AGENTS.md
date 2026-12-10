@@ -36,6 +36,7 @@ Small blocks, each with one job and its own tests.
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
+| `testdata/tidy-planted.zig` | Tidy's rules broken on purpose, for tidy's own test. Nothing compiles it. |
 
 ## Behaviour is injected as functions
 
@@ -62,6 +63,10 @@ Prefer a failed build to a runtime check. What poomd already checks while compil
   the code, and refuses to run when the variables are set.
 - Every buffer's size is derived from the longest thing it holds: formats, widest numbers,
   longest names.
+
+Documents are outside the build. No code reads README.md, AGENTS.md or any other document, for
+any reason, so that a change to prose never fails `zig build test`. What a document says of the
+code is kept true by review.
 
 ## Platform
 
@@ -113,7 +118,7 @@ in order: safety, performance, developer experience.
 `src/tidy.zig` fails the build when any of these breaks. It reads `build.zig` and every `.zig`
 file under `src/` (new files are picked up automatically):
 
-- Lines have 100 columns at most.
+- Files are UTF-8, and lines have 100 columns at most.
 - Functions have 70 lines at most. A function that returns a type, named in TitleCase ending in
   `Type`, declares the type: its methods are checked one by one instead.
 - Two assertions a function on average, across production code, counting functions of more than
@@ -131,6 +136,15 @@ file under `src/` (new files are picked up automatically):
 - `zig fmt --check` passes.
 
 When tidy is wrong, fix tidy, with a test for the case it missed; do not work around it.
+
+A rule that recognizes nothing leaves a clean tree clean, and passes. So each rule, a value of
+tidy's `Rule`, has a plant in `testdata/tidy-planted.zig`: a line that breaks it on purpose and
+ends by naming the finding it must draw (`draws: line_columns`). A rule about a whole file draws
+its finding at line 0, which the test names itself, and the test adds the two plants the file
+does not hold: a line that is not UTF-8, and a main.zig that imports nothing. Tidy's test holds
+it to exactly those findings, and fails on a rule with no plant: a new rule comes with one. No
+comment in the code exempts a line from a rule; an exception is a change to tidy, with its
+reason beside it.
 
 ### Enforced by review
 
@@ -167,17 +181,47 @@ These need a reader. Check each in your own diff before you commit.
 - **Back-of-the-envelope costs.** A change to what poomd reads, or how often, updates the cost
   sketch at the top of `src/main.zig`.
 - **Dependencies.** Zig, libc and libsystemd, nothing else. Tools are written in Zig.
+- **Documents follow the code.** A change to a default, a range, a protected name or a cost
+  updates what README.md and the cost sketch at the top of `src/main.zig` say of it, in the same
+  commit: nothing else checks them.
+- **Consistency is the last tiebreaker.** Clarity and simplicity come first: matching the
+  surrounding code is no defence of what is unclear or wrong there.
+
+## Verify by executing
+
+Reading the code, or its test, cannot disagree with you. Disagreement has to come from outside:
+a run, a probe, a planted defect. A claim that a change works, or that a check covers something,
+rests on one of those.
+
+- **Probe, don't read.** Run the code on real input and read what it did, its log included,
+  rather than conclude from the source what it does. The integration tests below are the probe
+  for the daemon.
+- **Check a fact where it happens, not where it is configured.** A setting, a unit line or a
+  document says what should happen; `/proc`, the journal or a run says what does. The locked
+  memory is read from `/proc`, and the sandbox is tried with `systemd-run`, not reasoned out from
+  the unit.
+- **Break what a test claims to catch.** Plant the defect in a scratch copy of the repository
+  and watch the test fail: a test that passes with the defect in place checks nothing. Tidy's
+  plants are the standing form of this.
+- **A check that runs is not a check that reaches.** Zig analyzes only the code a build reaches,
+  so a function nothing calls is not even type-checked, and a file `main.zig` does not import
+  loses its tests. Show that a check meets the input it exists for before you claim what it
+  covers.
+- **Scope a result narrowly, a defect widely.** A planted defect proves something about the site
+  it was planted at: name the site. A defect belongs to its mechanism: sweep every site of it. A
+  name is made safe where it is read from /proc and where it is read from the state file, so a
+  fix to one is a fix to both.
+- **Derive counts; never maintain them.** A number or a list in prose goes stale, and no test
+  notices. Give the command that derives it. A figure that must be written down names the
+  revision it was measured at.
 
 ## Testing
 
 Unit tests cover the pure functions, with invalid input and boundary values, and a randomized
 comparison of `growers_find` and `sizes_carry` against brute-force searches. `daemon_test.zig`
-plays the daemon's scenarios tick by tick against a simulated system: a pause, each answer, a
-resume from elsewhere, a stop still on its way and one a SIGCONT cancelled, an answer whose
-signal fails, a restart of the notification server, an episode's limit, restores from the state
-file, an edited one included, a runaway faster than the near band, a slow leak and one too slow
-to tell from noise, growers alike, and a bystander after a pause. A change to the daemon's
-behaviour comes with a scenario.
+plays the daemon's scenarios tick by tick against a simulated system;
+`grep '^test ' src/daemon_test.zig` lists them. A change to the daemon's behaviour comes with a
+scenario.
 
 The integration tests run poomd against a real process that grows. They are manual, because
 they need a user manager, and **they must never run a grower without a cgroup cap**: a runaway
@@ -214,7 +258,9 @@ freezes until the kernel's OOM killer acts.
 
 Check the locked memory after a change of buffers or libraries. `mlockall` compares the whole
 mapped size, `VmSize` in `/proc/$(pidof poomd)/status`, with the 8 MiB that a user unit may
-lock; later mappings must fit in what is left. It is about 5.9 MiB now.
+lock; later mappings must fit in what is left. Read it there, on the build you changed, not from
+a figure written down: the README's "about 5.9" is one such reading, and a change that moves it
+updates the README.
 
 ## Zig 0.17 notes
 
@@ -238,3 +284,12 @@ lock; later mappings must fit in what is left. It is about 5.9 MiB now.
 
 Write commit messages that inform the reader: what changed and why, in sentences. A pull request
 description is not in `git blame`, so it does not replace the commit message.
+
+- **The subject** is imperative, 72 characters at most, with no full stop.
+- **One logical change** a commit, and a pull request. Every hunk traces to what the change is
+  for; a cleanup or a bug it neither needs nor exposes is a change of its own.
+- **Done means nothing left to find.** Review the final state of the branch, not an earlier one.
+  Fix every defect you know of, or say in the code and the description why it stays: "minor" is
+  a severity, not a permission.
+- **On its own terms.** Titles, messages and descriptions state the problem, the change and the
+  reason, with no session artifacts, internal finding IDs or "audit" framing.
