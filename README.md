@@ -54,10 +54,24 @@ zig build -Doptimize=ReleaseSafe --prefix ~/.local
 systemctl --user daemon-reload
 systemctl --user enable --now poomd
 journalctl --user --unit poomd --follow
+poomd status
 ```
 
 `~/.local/bin/poomd` is the daemon and `~/.local/share/systemd/user/poomd.service` its unit. It
 runs in `session.slice`, beside the desktop.
+
+## Status and terminal answers
+
+`poomd status` prints whether poomd is running and in which mode (`act` or `watch`), how much RAM
+is available, and every paused, quitting and spared process from `$XDG_RUNTIME_DIR/poomd.state`
+with its current state (`stopped`, `running` or `gone`, plus the doubling mark for spared
+processes). It only reads; it locks no memory, opens no bus and writes no file. Its exit code is
+`0` when poomd is running, `3` when it is not, `1` when the state file cannot be read, and `2`
+for a usage error.
+
+From a terminal, you can also answer a paused process directly: `kill -CONT PID` resumes it (and
+poomd spares it at its pause size at the next check), and `kill -KILL PID` ends it immediately
+(and poomd notices it is gone at the next check).
 
 ## Settings
 
@@ -105,7 +119,7 @@ names can still be found.
 
 - it cannot lock its memory: unlocked, it could be swapped out exactly when memory runs out. A
   notification tells you, and the journal says why. A user unit may lock 8 MiB; poomd needs
-  about 5.9, its `VmSize` at commit 82ef8fc.
+  about 6.0, its `VmSize` at commit a36bfe3.
 - there is no session bus or notification server: it asks before it acts, so it needs one.
 - a setting is invalid.
 

@@ -736,6 +736,7 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
     var gone_process = simulation.get(100).process;
     gone_process.identity = gone;
     const records = [_]state_file.Record{
+        .{ .daemon = .{ .identity = .{ .pid = 42, .start_ticks = 7 }, .mode = .act } },
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 9 } },
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(101).process, .notification_id = 0 } },
