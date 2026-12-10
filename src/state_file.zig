@@ -47,10 +47,19 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     assert(length <= text_length_max);
     if (!file_write(path_new, text_buffer[0..length])) return false;
     if (linux.errno(linux.rename(path_new, path)) != .SUCCESS) {
-        _ = linux.unlink(path_new);
+        new_remove(path_new);
         return false;
     }
     return true;
+}
+
+/// Removes the new file that a failed save leaves, so that none lies about half written.
+fn new_remove(path_new: [:0]const u8) void {
+    assert(path_new[0] == '/');
+    const removed = linux.errno(linux.unlink(path_new));
+    if (removed != .SUCCESS) {
+        log.info("could not remove {s} ({s})", .{ path_new, @tagName(removed) });
+    }
 }
 
 pub const Paths = struct {
@@ -75,17 +84,41 @@ pub fn load(paths: Paths, records: []Record) u32 {
         .ok => |text| text,
         .missing => return 0,
         .failed => {
-            if (linux.errno(linux.rename(paths.path, paths.path_unreadable)) == .SUCCESS) {
-                log.info("could not read {s}; moved it to {s}", .{
-                    paths.path, paths.path_unreadable,
-                });
-            } else {
-                log.info("could not read {s}, nor move it aside", .{paths.path});
-            }
+            // The processes it lists as paused stay stopped, and nothing asks about them: a scan
+            // skips stopped processes, which may be someone else's. Issue #20 tracks the fix.
+            unreadable_set_aside(paths);
             return 0;
         },
     };
     return records_decode(.{ .text = text, .path = paths.path, .records = records });
+}
+
+/// Moves an unreadable file aside. An earlier one there gives way, and the log says so: of the
+/// two, the newer names the processes more likely to be paused still.
+fn unreadable_set_aside(paths: Paths) void {
+    assert(paths.path_unreadable.len > paths.path.len);
+    const fd = linux.AT.FDCWD;
+    const flags = linux.RENAME{ .NOREPLACE = true, .EXCHANGE = false, .WHITEOUT = false };
+    const moved = linux.renameat2(fd, paths.path, fd, paths.path_unreadable, flags);
+    var moved_errno = linux.errno(moved);
+    if (moved_errno == .SUCCESS) {
+        log.info("could not read {s}; moved it to {s}", .{ paths.path, paths.path_unreadable });
+        return;
+    }
+    if (moved_errno == .EXIST) {
+        // The error to log is the second rename's: the first's says only that a file was there.
+        moved_errno = linux.errno(linux.rename(paths.path, paths.path_unreadable));
+        if (moved_errno == .SUCCESS) {
+            log.info("could not read {s}; moved it to {s}, replacing an earlier one", .{
+                paths.path, paths.path_unreadable,
+            });
+            return;
+        }
+    }
+    assert(moved_errno != .SUCCESS);
+    log.info("could not read {s}, nor move it aside ({s}); the next save replaces it", .{
+        paths.path, @tagName(moved_errno),
+    });
 }
 
 /// The records in `text`, read from `path`, which only the log names.
@@ -101,11 +134,13 @@ fn records_decode(options: struct {
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     var count: u32 = 0;
+    // Counted and logged once: a damaged file may hold thousands of malformed lines.
+    var malformed_count: u32 = 0;
     for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
         if (line.len == 0) continue;
         const record = line_decode(line) orelse {
-            log.info("ignoring a malformed line in {s}", .{options.path});
+            malformed_count += 1;
             continue;
         };
         if (count == records.len) {
@@ -115,7 +150,11 @@ fn records_decode(options: struct {
         records[count] = record;
         count += 1;
     } else unreachable; // splitScalar yields at most text.len + 1 items before null.
+    if (malformed_count > 0) {
+        log.info("ignoring {d} malformed lines in {s}", .{ malformed_count, options.path });
+    }
     assert(count <= records.len);
+    assert(count + malformed_count <= text.len);
     return count;
 }
 
@@ -211,29 +250,27 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
         _ = linux.close(fd);
     };
 
+    // Whether every byte went out decides, not how the loop ended: the last pass may be the one
+    // that writes the last bytes.
     var written: usize = 0;
     for (0..bytes.len + 64) |_| {
         if (written == bytes.len) break;
         const got = linux.write(fd, bytes[written..].ptr, bytes.len - written);
         const write_errno = linux.errno(got);
         if (write_errno == .INTR) continue;
-        if (write_errno != .SUCCESS) {
-            _ = linux.unlink(path);
-            return false;
-        }
-        if (got == 0) {
-            _ = linux.unlink(path);
-            return false;
-        }
+        if (write_errno != .SUCCESS) break;
+        if (got == 0) break;
+        assert(got <= bytes.len - written);
         written += got;
-    } else {
-        _ = linux.unlink(path);
+    }
+    assert(written <= bytes.len);
+    if (written < bytes.len) {
+        new_remove(path);
         return false;
     }
-    assert(written == bytes.len);
     closed = true;
     if (linux.errno(linux.close(fd)) != .SUCCESS) {
-        _ = linux.unlink(path);
+        new_remove(path);
         return false;
     }
     return true;
@@ -277,6 +314,8 @@ test "line_encode and line_decode: what is written reads back the same" {
 }
 
 test "line_decode: a name that is not valid, printable UTF-8 is made safe" {
+    // A person may edit the file: an invalid byte, a C1 control and a bidirectional override in
+    // a recorded name each become '?', byte for byte, as a scan makes them.
     const decoded = line_decode("paused 1 2 3 4 a\xffb").?;
     try testing.expectEqualStrings("a?b", decoded.paused.process.name_slice());
     const control = line_decode("paused 1 2 3 4 a\xc2\x9b\xe2\x80\xae").?;

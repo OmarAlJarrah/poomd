@@ -325,10 +325,17 @@ fn desktop_open(
     cgroup_required: []const u8,
     names_protected_user: []const []const u8,
 ) void {
-    var client = notifications.Client.open(call_timeout_us) orelse
+    const client = notifications.Client.open(call_timeout_us) orelse
         exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
+    desktop.init(client, cgroup_required, names_protected_user);
+    // Subscribed before the server is asked its name, which tells the client the name's first
+    // owner: every later change then comes as a signal, read after that reply.
+    if (!desktop.subscribe()) {
+        desktop.deinit();
+        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
+    }
     for (0..server_attempts_max) |attempt| {
-        if (client.server_check()) break;
+        if (desktop.client.server_check()) break;
         log.info("no notification server yet (attempt {d} of {d})", .{
             attempt + 1, server_attempts_max,
         });
@@ -337,14 +344,8 @@ fn desktop_open(
             if (!slept) log.info("could not wait out the interval between attempts", .{});
         }
     } else {
-        client.deinit();
-        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
-    }
-
-    desktop.init(client, cgroup_required, names_protected_user);
-    if (!desktop.subscribe()) {
         desktop.deinit();
-        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
+        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
     }
 }
 

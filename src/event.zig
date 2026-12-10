@@ -4,10 +4,21 @@
 const Answer = @import("question.zig").Answer;
 
 pub const Event = union(enum) {
-    /// The server's reply to a Notify call, by the call's cookie: the ID, or null on an error.
-    notify_reply: struct { request: u64, notification_id: ?u32 },
+    notify_reply: NotifyReply,
     action: struct { notification_id: u32, answer: Answer },
     closed: struct { notification_id: u32 },
-    /// The notification server started or stopped, so no notification of poomd's is on screen.
-    server_change,
+    /// The notification server started, stopped or was replaced, so no notification of poomd's is
+    /// on screen. `owner_left` says whether a server had the name before: the questions on their
+    /// way went to that server.
+    server_change: struct { owner_left: bool },
+};
+
+/// The reply to a Notify call, by the call's cookie: the ID, or null on an error.
+pub const NotifyReply = struct {
+    request: u64,
+    notification_id: ?u32,
+    /// Whether it came from the server that has the name. Another server's notification can be
+    /// neither answered, since the bus delivers presses from the name's owner alone, nor closed,
+    /// since a close sent to the name reaches the owner.
+    from_owner: bool,
 };
