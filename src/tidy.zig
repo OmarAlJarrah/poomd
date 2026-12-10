@@ -310,10 +310,13 @@ const Functions = struct {
             }
             if (function_ends_on_its_line(trimmed)) return;
             if (functions.count == functions_open_max) return error.FunctionsTooDeep;
+            // A TitleCase name returns a type; a line whose name tidy cannot read returns none.
+            var returns_type = false;
+            if (name.len > 0) returns_type = std.ascii.isUpper(name[0]);
             functions.open[functions.count] = .{
                 .line_number = line_number,
                 .indent = indent,
-                .returns_type = name.len > 0 and std.ascii.isUpper(name[0]),
+                .returns_type = returns_type,
             };
             functions.count += 1;
             return;

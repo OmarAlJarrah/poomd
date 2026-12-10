@@ -114,15 +114,22 @@ fn unreadable_set_aside(paths: Paths) void {
         log.info("could not read {s}; moved it to {s}", .{ paths.path, paths.path_unreadable });
         return;
     }
-    if (moved_errno == .EXIST) {
-        // The error to log is the second rename's: the first's says only that a file was there.
-        moved_errno = linux.errno(linux.rename(paths.path, paths.path_unreadable));
-        if (moved_errno == .SUCCESS) {
-            log.info("could not read {s}; moved it to {s}, replacing an earlier one", .{
-                paths.path, paths.path_unreadable,
-            });
-            return;
-        }
+    // EXIST: an earlier file is there, which the newer replaces. INVAL: the file system cannot
+    // rename without replacing, so a plain rename is the only one it has. Either way, the error
+    // to log is the plain rename's.
+    const replacing = moved_errno == .EXIST;
+    switch (moved_errno) {
+        .EXIST, .INVAL => {
+            moved_errno = linux.errno(linux.rename(paths.path, paths.path_unreadable));
+            if (moved_errno == .SUCCESS) {
+                const replaced: []const u8 = if (replacing) ", replacing an earlier one" else "";
+                log.info("could not read {s}; moved it to {s}{s}", .{
+                    paths.path, paths.path_unreadable, replaced,
+                });
+                return;
+            }
+        },
+        else => {},
     }
     assert(moved_errno != .SUCCESS);
     log.info("could not read {s}, nor move it aside ({s}); the next save replaces it", .{
