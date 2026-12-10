@@ -146,7 +146,8 @@ comptime {
     assert(notifications.pending_max >= 2 * pauses_max);
     // Static buffers stay well below LimitMEMLOCK=8M, leaving room for code, libc and libsystemd.
     const static_bytes = @sizeOf(Desktop) + @sizeOf(Daemon) + @sizeOf(@TypeOf(records)) +
-        @sizeOf(@TypeOf(state_path_buffer)) + @sizeOf(@TypeOf(state_path_new_buffer));
+        @sizeOf(@TypeOf(state_path_buffer)) + @sizeOf(@TypeOf(state_path_new_buffer)) +
+        @sizeOf(@TypeOf(state_path_unreadable_buffer));
     assert(static_bytes <= 1024 * 1024);
     // Startup waits at most five minutes for the notification server, timeouts included.
     const wait_ms_max = (server_attempts_max - 1) * server_attempt_interval_ms +
@@ -157,13 +158,17 @@ comptime {
 var desktop: Desktop = undefined;
 var daemon: Daemon = undefined;
 var records: [Daemon.records_max]state_file.Record = undefined;
-/// The state file's paths, XDG_RUNTIME_DIR's "/poomd.state" and the same with ".new", which the
-/// file is written to first. The kernel opens no path longer than PATH_MAX, its terminating zero
-/// included, so the longer of the two is held to it.
-var state_path_buffer: [linux.PATH_MAX - ".new".len]u8 = undefined;
+/// The state file's paths: XDG_RUNTIME_DIR's "/poomd.state"; the same with ".new", which the file
+/// is written to first; and with ".unreadable", where a file poomd cannot read is moved. The
+/// kernel opens no path longer than PATH_MAX, its terminating zero included, so the longest of
+/// them is held to it.
+var state_path_buffer: [linux.PATH_MAX - state_suffix_length_max]u8 = undefined;
 var state_path_new_buffer: [linux.PATH_MAX]u8 = undefined;
+var state_path_unreadable_buffer: [linux.PATH_MAX]u8 = undefined;
 var state_path: [:0]const u8 = undefined;
 var state_path_new: [:0]const u8 = undefined;
+var state_path_unreadable: [:0]const u8 = undefined;
+const state_suffix_length_max: u32 = @max(".new".len, ".unreadable".len);
 
 /// Reads the settings, or refuses to run with a wrong one: a guard misconfigured is worse than
 /// none, since it looks like protection.
@@ -204,8 +209,13 @@ fn state_paths_init() void {
     state_path_new = std.mem.printSentinel(&state_path_new_buffer, "{s}.new", .{
         state_path,
     }, 0) catch unreachable;
+    const unreadable_buffer = &state_path_unreadable_buffer;
+    state_path_unreadable = std.mem.printSentinel(unreadable_buffer, "{s}.unreadable", .{
+        state_path,
+    }, 0) catch unreachable;
     assert(state_path[0] == '/');
     assert(state_path_new.len == state_path.len + ".new".len);
+    assert(state_path_unreadable.len == state_path.len + ".unreadable".len);
 }
 
 /// Connects to the notification server, waiting for it while the session starts.
@@ -248,7 +258,8 @@ fn memory_lock() void {
 }
 
 fn state_restore() void {
-    const count = state_file.load(state_path, &records);
+    const paths = state_file.Paths{ .path = state_path, .path_unreadable = state_path_unreadable };
+    const count = state_file.load(paths, &records);
     assert(count <= records.len);
     daemon.restore(records[0..count]);
     assert(daemon.pauses.count + daemon.spared.count <= count); // Restored only what was there.

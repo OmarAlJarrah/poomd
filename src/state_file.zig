@@ -51,21 +51,39 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     return true;
 }
 
+pub const Paths = struct {
+    path: [:0]const u8,
+    /// Beside `path`: where a file that exists but cannot be read is moved.
+    path_unreadable: [:0]const u8,
+};
+
 /// Reads the file's records into `records`; returns how many, 0 when there is no file or it
 /// cannot be read. Lines that do not parse are skipped: a person may have edited the file.
-pub fn load(path: [:0]const u8, records: []Record) u32 {
+///
+/// A file that cannot be read is moved aside rather than left where the next save replaces it:
+/// it may name processes that a run before this one left paused, which a person can still find
+/// there. When it cannot be moved, its directory most likely refuses the save as well.
+pub fn load(paths: Paths, records: []Record) u32 {
     assert(records.len > 0);
     assert(records.len <= records_max);
+    assert(std.mem.startsWith(u8, paths.path_unreadable, paths.path));
+    assert(paths.path_unreadable.len > paths.path.len);
 
-    const text = switch (procfs.file_read_result(path, &text_buffer)) {
+    const text = switch (procfs.file_read_result(paths.path, &text_buffer)) {
         .ok => |text| text,
         .missing => return 0,
         .failed => {
-            log.info("could not read {s}", .{path});
+            if (linux.errno(linux.rename(paths.path, paths.path_unreadable)) == .SUCCESS) {
+                log.info("could not read {s}; moved it to {s}", .{
+                    paths.path, paths.path_unreadable,
+                });
+            } else {
+                log.info("could not read {s}, nor move it aside", .{paths.path});
+            }
             return 0;
         },
     };
-    return records_decode(text, path, records);
+    return records_decode(text, paths.path, records);
 }
 
 fn records_decode(text: []const u8, path: []const u8, records: []Record) u32 {
