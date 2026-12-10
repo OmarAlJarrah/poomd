@@ -98,19 +98,22 @@ fn unreadable_set_aside(paths: Paths) void {
     const fd = linux.AT.FDCWD;
     const flags = linux.RENAME{ .NOREPLACE = true, .EXCHANGE = false, .WHITEOUT = false };
     const moved = linux.renameat2(fd, paths.path, fd, paths.path_unreadable, flags);
-    const moved_errno = linux.errno(moved);
+    var moved_errno = linux.errno(moved);
     if (moved_errno == .SUCCESS) {
         log.info("could not read {s}; moved it to {s}", .{ paths.path, paths.path_unreadable });
         return;
     }
     if (moved_errno == .EXIST) {
-        if (linux.errno(linux.rename(paths.path, paths.path_unreadable)) == .SUCCESS) {
+        // The error to log is the second rename's: the first's says only that a file was there.
+        moved_errno = linux.errno(linux.rename(paths.path, paths.path_unreadable));
+        if (moved_errno == .SUCCESS) {
             log.info("could not read {s}; moved it to {s}, replacing an earlier one", .{
                 paths.path, paths.path_unreadable,
             });
             return;
         }
     }
+    assert(moved_errno != .SUCCESS);
     log.info("could not read {s}, nor move it aside ({s}); the next save replaces it", .{
         paths.path, @tagName(moved_errno),
     });
