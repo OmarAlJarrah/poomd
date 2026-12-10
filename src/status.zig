@@ -495,14 +495,33 @@ test "run_with: covers running, not running, missing file, no daemon, gone, and 
         );
     }
 
-    // 6. Unreadable path (a directory) -> exit 1 with stderr error.
+    // 6. Unreadable path (a directory) -> exit 1 with stderr error, left untouched on disk.
     {
+        var unreadable_buffer: [128]u8 = undefined;
+        const unreadable_path = std.mem.printSentinel(
+            &unreadable_buffer,
+            "/tmp/poomd-status-dir-{d}.state",
+            .{pid},
+            0,
+        ) catch unreachable;
+        var moved_buffer: [160]u8 = undefined;
+        const moved_path = std.mem.printSentinel(
+            &moved_buffer,
+            "{s}.unreadable",
+            .{unreadable_path},
+            0,
+        ) catch unreachable;
+        assert(linux.errno(linux.mkdir(unreadable_path, 0o700)) == .SUCCESS);
+        defer _ = linux.rmdir(unreadable_path);
+
         var standard = Writer.init(&output_buffer);
         var error_stream = Writer.init(&error_buffer);
         const outputs = Outputs{ .standard = &standard, .error_stream = &error_stream };
-        const code = run_with("/tmp", outputs, FakeProc.readers);
+        const code = run_with(unreadable_path, outputs, FakeProc.readers);
         try testing.expectEqual(Exit.failed, code);
         try testing.expect(std.mem.indexOf(u8, error_stream.slice(), "could not read") != null);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.access(unreadable_path, 0)));
+        try testing.expectEqual(linux.E.NOENT, linux.errno(linux.access(moved_path, 0)));
     }
 }
 

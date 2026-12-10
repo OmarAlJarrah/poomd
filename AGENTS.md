@@ -297,7 +297,7 @@ freezes until the kernel's OOM killer acts.
 Check the locked memory after a change of buffers or libraries. `mlockall` compares the whole
 mapped size, `VmSize` in `/proc/$(pidof poomd)/status`, with the 8 MiB that a user unit may
 lock; later mappings must fit in what is left. Read it there, on the build you changed, not from
-a figure written down: the README's "about 5.9" is one such reading, and a change that moves it
+a figure written down: the README's "about 6.0" is one such reading, and a change that moves it
 updates the README.
 
 ## Zig 0.17 notes

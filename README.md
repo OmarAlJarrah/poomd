@@ -119,7 +119,7 @@ names can still be found.
 
 - it cannot lock its memory: unlocked, it could be swapped out exactly when memory runs out. A
   notification tells you, and the journal says why. A user unit may lock 8 MiB; poomd needs
-  about 6.0, its `VmSize` at commit 47b0fe4.
+  about 6.0, its `VmSize` at commit a36bfe3.
 - there is no session bus or notification server: it asks before it acts, so it needs one.
 - a setting is invalid.
 
