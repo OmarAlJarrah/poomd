@@ -7,7 +7,7 @@
 //! keeps the slot of a call answered and the owner of the server's name, so that it can tell
 //! the next reply's server, and the notifications that a server without the name showed, which
 //! it closes after the pass; the desktop counts the button presses it ignored, and logs them
-//! once a wait.
+//! once a wait, and once more as poomd exits.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -137,6 +137,9 @@ pub const Desktop = struct {
 
     /// Releases the bus connection and every owned sd-bus slot.
     pub fn deinit(desktop: *Desktop) void {
+        // The counts of the last wait, which the next would have logged: every exit comes here,
+        // but a stop by a signal, which poomd does not catch, and which loses them.
+        desktop.counts_log();
         desktop.client.deinit();
     }
 
@@ -151,9 +154,9 @@ pub const Desktop = struct {
         );
     }
 
-    /// Logs what the callbacks counted since the last wait, once, so that a client sending presses
+    /// Logs what the callbacks counted since it last did, once, so that a client sending presses
     /// cannot flood the journal, and resets the counts.
-    fn wait_until_counts_log(desktop: *Desktop) void {
+    fn counts_log(desktop: *Desktop) void {
         if (desktop.presses_refused_count > 0) {
             log.info("ignored {d} button presses that the notification server did not send", .{
                 desktop.presses_refused_count,
@@ -192,7 +195,7 @@ pub const Desktop = struct {
     pub fn wait_until(desktop: *Desktop, deadline_ms: u64) notifications.Wait {
         assert(deadline_ms > 0);
         assert(desktop.events.count == 0);
-        desktop.wait_until_counts_log();
+        desktop.counts_log();
         desktop.client.owner_ask_retry();
         for (0..wait_wakes_max) |_| {
             const now_ms = clock.monotonic_ms();
