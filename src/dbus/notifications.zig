@@ -99,7 +99,7 @@ pub const Client = struct {
         assert(bus_open != null); // sd-bus sets the bus whenever it succeeds.
         const bus = bus_open.?;
         if (sd_bus.sd_bus_set_method_call_timeout(bus, call_timeout_us) < 0) {
-            _ = sd_bus.sd_bus_flush_close_unref(bus);
+            _ = sd_bus.sd_bus_close_unref(bus);
             return null;
         }
         return .{
@@ -110,16 +110,18 @@ pub const Client = struct {
         };
     }
 
-    /// Releases every owned sd-bus slot and closes the bus connection.
+    /// Closes the bus connection, then releases every owned sd-bus slot. Nothing is flushed:
+    /// flushing waits, with no timeout, until the bus daemon reads what is queued, and poomd
+    /// closes before exiting, when the bus may be the reason. Closed first, the bus also sends
+    /// no RemoveMatch call for the match slots released after it.
     pub fn deinit(client: *Client) void {
+        sd_bus.sd_bus_close(client.bus);
         for (client.pending.slice()) |entry| {
             _ = sd_bus.sd_bus_slot_unref(entry.slot);
         }
         client.pending.clear();
         client.match_slots_clear();
-        _ = sd_bus.sd_bus_flush_close_unref(client.bus);
-        assert(client.pending.count == 0);
-        for (client.match_slots) |slot| assert(slot == null);
+        _ = sd_bus.sd_bus_unref(client.bus);
     }
 
     /// Asks the server's name, which starts the server through D-Bus activation when it is not

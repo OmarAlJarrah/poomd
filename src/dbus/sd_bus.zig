@@ -19,6 +19,9 @@ pub const Callback = *const fn (?*Message, ?*anyopaque, ?*Error) callconv(.c) c_
 
 pub extern "c" fn sd_bus_open_user(bus: *?*Bus) c_int;
 pub extern "c" fn sd_bus_flush_close_unref(bus: ?*Bus) ?*Bus;
+pub extern "c" fn sd_bus_close(bus: ?*Bus) void;
+pub extern "c" fn sd_bus_close_unref(bus: ?*Bus) ?*Bus;
+pub extern "c" fn sd_bus_unref(bus: ?*Bus) ?*Bus;
 pub extern "c" fn sd_bus_set_method_call_timeout(bus: *Bus, usec: u64) c_int;
 pub extern "c" fn sd_bus_is_ready(bus: *Bus) c_int;
 pub extern "c" fn sd_bus_process(bus: *Bus, ret: ?*?*Message) c_int;
