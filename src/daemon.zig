@@ -88,8 +88,8 @@ pub fn DaemonType(
         reading_last: ?Reading,
         /// Groups of same-name processes paused together; total members never exceed `pauses_max`.
         groups: BoundedArrayType(Group, limits.pauses_max),
-        /// The processes the user resumed, never to be paused again; the oldest goes first.
-        spared: BoundedArrayType(Identity, limits.spared_max),
+        /// Processes the user resumed, spared until their mark; the oldest goes first.
+        spared: BoundedArrayType(Process, limits.spared_max),
         episode_pause_count: u32,
         /// Whether groups or spared changed since the state file was last written.
         state_dirty: bool,
@@ -189,7 +189,7 @@ pub fn DaemonType(
             for (records) |*record| {
                 switch (record.*) {
                     .paused => {},
-                    .spared => |identity| daemon.spare_restore(identity),
+                    .spared => |spared| daemon.spare_restore(&spared.process),
                 }
             }
             daemon.state_dirty = true; // Drops what is gone from the file.
@@ -208,8 +208,8 @@ pub fn DaemonType(
                     count += 1;
                 }
             }
-            for (daemon.spared.slice()) |identity| {
-                records[count] = .{ .spared = identity };
+            for (daemon.spared.slice()) |*entry| {
+                records[count] = .{ .spared = .{ .process = entry.* } };
                 count += 1;
             }
             assert(count <= records_max);
@@ -401,59 +401,102 @@ pub fn DaemonType(
             assert(episode_left <= limits.pauses_max);
             const window = daemon.window.?;
             assert(now_ms >= window.start_ms);
-            const within_ms = now_ms - window.start_ms;
 
-            var paused: [limits.pauses_max]Identity = undefined;
-            const paused_existing = daemon.paused_identities_collect(&paused);
             const count = daemon.table_counts[current_index];
             const current = daemon.tables[current_index][0..count];
             const sizes_start = daemon.sizes_bytes_start[current_index][0..count];
             var growers: [limits.pauses_max]u32 = undefined;
-            const growers_count = policy.growers_find(.{
-                .processes = current,
-                .sizes_bytes_start = sizes_start,
-                .spared = daemon.spared.slice(),
-                .paused = paused[0..paused_existing],
-                .growth_bytes_min = daemon.config.growth_bytes_min,
-            }, growers[0..episode_left]);
-            var group_of_grower: [limits.pauses_max]u32 = undefined;
-            const group_count = policy.groups_split(
+            const growers_count = daemon.growers_select(
                 current,
-                growers[0..growers_count],
-                group_of_grower[0..growers_count],
+                sizes_start,
+                growers[0..episode_left],
             );
-            assert(group_count <= growers_count);
-
-            // Walk growers biggest-first so a full pause table still stops the biggest growers
-            // across different names, routing each stopped process into its name's group.
-            var group_indices: [limits.pauses_max]?u32 = @splat(null);
-            var paused_count: u32 = 0;
-            for (growers[0..growers_count], group_of_grower[0..growers_count]) |grower, group_id| {
-                const entry = &current[grower];
-                if (daemon.pauses_count() == limits.pauses_max) {
-                    log.info("not pausing {s} (PID {d}): {d} processes are paused already", .{
-                        entry.name_slice(), entry.identity.pid, limits.pauses_max,
-                    });
-                    break;
-                }
-                assert(entry.size_bytes >= sizes_start[grower]);
-                const growth_bytes = entry.size_bytes - sizes_start[grower];
-                assert(growth_bytes >= daemon.config.growth_bytes_min);
-                const subject = question.Subject{
-                    .process = entry.*,
-                    .growth = .{ .bytes = growth_bytes, .within_ms = within_ms },
-                    .stopped_seen = false,
-                };
-                if (daemon.group_member_pause(&subject, &group_indices[group_id], now_ms)) {
-                    paused_count += 1;
-                }
-            }
+            const paused_count = daemon.growers_stop(.{
+                .processes = current,
+                .sizes_start = sizes_start,
+                .growers = growers[0..growers_count],
+                .within_ms = now_ms - window.start_ms,
+                .now_ms = now_ms,
+            });
             assert(paused_count <= episode_left);
             daemon.episode_pause_count += paused_count;
             if (daemon.episode_pause_count == daemon.config.pauses_per_episode_max) {
                 log.info("paused {d} processes since memory ran low; no more until it recovers", .{
                     daemon.episode_pause_count,
                 });
+            }
+            return paused_count;
+        }
+
+        fn growers_select(
+            daemon: *const Daemon,
+            processes: []const Process,
+            sizes_start: []const u64,
+            growers: []u32,
+        ) u32 {
+            assert(processes.len == sizes_start.len);
+            assert(growers.len > 0);
+            var paused: [limits.pauses_max]Identity = undefined;
+            const paused_existing = daemon.paused_identities_collect(&paused);
+            var spared_policy: [limits.spared_max]policy.Spared = undefined;
+            const spared_count = daemon.spared_policy_collect(&spared_policy);
+            return policy.growers_find(.{
+                .processes = processes,
+                .sizes_bytes_start = sizes_start,
+                .spared = spared_policy[0..spared_count],
+                .excluded = paused[0..paused_existing],
+                .growth_bytes_min = daemon.config.growth_bytes_min,
+            }, growers);
+        }
+
+        const GrowersStop = struct {
+            processes: []const Process,
+            sizes_start: []const u64,
+            growers: []const u32,
+            within_ms: u64,
+            now_ms: u64,
+        };
+
+        fn growers_stop(daemon: *Daemon, options: GrowersStop) u32 {
+            var group_of_grower: [limits.pauses_max]u32 = undefined;
+            const group_count = policy.groups_split(
+                options.processes,
+                options.growers,
+                group_of_grower[0..options.growers.len],
+            );
+            assert(group_count <= options.growers.len);
+
+            // Walk growers biggest-first so a full pause table still stops the biggest growers
+            // across different names, routing each stopped process into its name's group.
+            var group_indices: [limits.pauses_max]?u32 = @splat(null);
+            var paused_count: u32 = 0;
+            for (options.growers, group_of_grower[0..options.growers.len]) |grower, group_id| {
+                const entry = &options.processes[grower];
+                if (daemon.pauses_count() == limits.pauses_max) {
+                    log.info("not pausing {s} (PID {d}): {d} processes are paused already", .{
+                        entry.name_slice(), entry.identity.pid, limits.pauses_max,
+                    });
+                    break;
+                }
+                assert(entry.size_bytes >= options.sizes_start[grower]);
+                const growth_bytes = entry.size_bytes - options.sizes_start[grower];
+                assert(growth_bytes >= daemon.config.growth_bytes_min);
+                const resumed_size = if (daemon.spared_find(entry.identity)) |spared_index|
+                    daemon.spared.get(spared_index).size_bytes
+                else
+                    null;
+                const subject = question.Subject{
+                    .process = entry.*,
+                    .growth = .{ .bytes = growth_bytes, .within_ms = options.within_ms },
+                    .size_bytes_resumed = resumed_size,
+                    .stopped_seen = false,
+                };
+                if (daemon.group_member_pause(&subject, &group_indices[group_id], options.now_ms)) {
+                    // Remove any prior spared mark once paused again so groups and spared stay
+                    // disjoint; a later resume sets a fresh mark from the new size.
+                    daemon.spared_remove(entry.identity);
+                    paused_count += 1;
+                }
             }
             return paused_count;
         }
@@ -489,6 +532,20 @@ pub fn DaemonType(
                 entry.name_slice(), entry.identity.pid, size,
             });
             return true;
+        }
+
+        fn spared_policy_collect(
+            daemon: *const Daemon,
+            buffer: *[limits.spared_max]policy.Spared,
+        ) u32 {
+            for (daemon.spared.slice(), 0..) |*entry, index| {
+                buffer[index] = .{
+                    .identity = entry.identity,
+                    .size_bytes_resumed = entry.size_bytes,
+                };
+            }
+            assert(daemon.spared.count <= limits.spared_max);
+            return daemon.spared.count;
         }
 
         fn paused_identities_collect(
@@ -576,7 +633,7 @@ pub fn DaemonType(
                             log.info("{s} (PID {d}) was resumed elsewhere; sparing it", .{
                                 member.process.name_slice(), identity.pid,
                             });
-                            daemon.spare(identity);
+                            daemon.spare(&member.process);
                             _ = group.members.ordered_remove(member_index);
                             daemon.state_dirty = true;
                             changed = true;
@@ -615,10 +672,10 @@ pub fn DaemonType(
                         log.info("resumed {s} (PID {d}) as asked; sparing it", .{
                             name, identity.pid,
                         });
-                        daemon.spare(identity);
+                        daemon.spare(&member.process);
                     } else {
                         log.info("killed {s} (PID {d}) as asked", .{ name, identity.pid });
-                        assert(!policy.identities_contain(daemon.spared.slice(), identity));
+                        assert(daemon.spared_find(identity) == null);
                     }
                     _ = group.members.ordered_remove(member_index);
                     daemon.state_dirty = true;
@@ -698,10 +755,10 @@ pub fn DaemonType(
             assert(subject.name_length > 0);
             if (!effects.process_admitted(daemon.context, subject.identity)) return;
             if (daemon.member_find_identity(subject.identity)) return; // Listed twice.
-            if (policy.identities_contain(daemon.spared.slice(), subject.identity)) return;
+            if (daemon.spared_find(subject.identity) != null) return;
             switch (effects.process_state(daemon.context, subject.identity)) {
                 .gone => {},
-                .running => daemon.spare(subject.identity),
+                .running => daemon.spare(subject),
                 .stopped => {
                     if (daemon.pauses_count() == limits.pauses_max) {
                         log.info("not restoring {s} (PID {d}): {d} processes are paused already", .{
@@ -712,6 +769,7 @@ pub fn DaemonType(
                     const member = question.Subject{
                         .process = subject.*,
                         .growth = null,
+                        .size_bytes_resumed = null,
                         .stopped_seen = true,
                     };
                     if (notification_id != 0) {
@@ -748,22 +806,44 @@ pub fn DaemonType(
             }
         }
 
-        fn spare_restore(daemon: *Daemon, identity: Identity) void {
-            assert(identity.pid > 0);
-            if (!effects.process_admitted(daemon.context, identity)) return;
-            if (daemon.member_find_identity(identity)) return; // Paused, which wins.
-            if (effects.process_state(daemon.context, identity) == .gone) return;
-            daemon.spare(identity);
-            assert(!daemon.member_find_identity(identity));
+        fn spare_restore(daemon: *Daemon, entry: *const Process) void {
+            assert(entry.identity.pid > 0);
+            assert(entry.name_length > 0);
+            if (!effects.process_admitted(daemon.context, entry.identity)) return;
+            if (daemon.member_find_identity(entry.identity)) return; // Paused, which wins.
+            if (effects.process_state(daemon.context, entry.identity) == .gone) return;
+            daemon.spare(entry);
+            assert(!daemon.member_find_identity(entry.identity));
         }
 
-        fn spare(daemon: *Daemon, identity: Identity) void {
-            assert(identity.pid > 0);
-            if (policy.identities_contain(daemon.spared.slice(), identity)) return;
+        fn spare(daemon: *Daemon, entry: *const Process) void {
+            assert(entry.identity.pid > 0);
+            assert(entry.name_length > 0);
+            if (daemon.spared_find(entry.identity)) |index| {
+                daemon.spared.get(index).* = entry.*;
+                daemon.state_dirty = true;
+                return;
+            }
             if (daemon.spared.full()) _ = daemon.spared.ordered_remove(0);
-            daemon.spared.push(identity);
+            daemon.spared.push(entry.*);
             daemon.state_dirty = true;
-            assert(policy.identities_contain(daemon.spared.slice(), identity));
+            assert(daemon.spared_find(entry.identity) != null);
+        }
+
+        fn spared_find(daemon: *const Daemon, identity: Identity) ?u32 {
+            assert(identity.pid > 0);
+            for (daemon.spared.slice(), 0..) |*entry, index| {
+                if (entry.identity.eql(identity)) return @intCast(index);
+            }
+            return null;
+        }
+
+        fn spared_remove(daemon: *Daemon, identity: Identity) void {
+            assert(identity.pid > 0);
+            const index = daemon.spared_find(identity) orelse return;
+            _ = daemon.spared.ordered_remove(index);
+            daemon.state_dirty = true;
+            assert(daemon.spared_find(identity) == null);
         }
 
         fn group_find_request(daemon: *const Daemon, request: u64) ?u32 {
