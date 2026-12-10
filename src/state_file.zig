@@ -44,28 +44,50 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     }
     assert(length <= text_length_max);
     if (!file_write(path_new, text_buffer[0..length])) return false;
-    return linux.errno(linux.rename(path_new, path)) == .SUCCESS;
+    if (linux.errno(linux.rename(path_new, path)) != .SUCCESS) {
+        _ = linux.unlink(path_new);
+        return false;
+    }
+    return true;
 }
 
-/// Reads the file's records into `records`; returns how many, 0 when there is no file. Lines
-/// that do not parse are skipped: a person may have edited the file.
+/// Reads the file's records into `records`; returns how many, 0 when there is no file or it
+/// cannot be read. Lines that do not parse are skipped: a person may have edited the file.
 pub fn load(path: [:0]const u8, records: []Record) u32 {
     assert(records.len > 0);
     assert(records.len <= records_max);
 
-    const text = procfs.file_read(path, &text_buffer) orelse return 0;
+    const text = switch (procfs.file_read_result(path, &text_buffer)) {
+        .ok => |text| text,
+        .missing => return 0,
+        .failed => {
+            log.info("could not read {s}", .{path});
+            return 0;
+        },
+    };
+    return records_decode(text, path, records);
+}
+
+fn records_decode(text: []const u8, path: []const u8, records: []Record) u32 {
+    assert(records.len > 0);
+    assert(records.len <= records_max);
+
     var lines = std.mem.splitScalar(u8, text, '\n');
     var count: u32 = 0;
-    for (0..records_max + 1) |_| {
+    for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
-        if (count == records.len) break;
         if (line.len == 0) continue;
-        records[count] = line_decode(line) orelse {
+        const record = line_decode(line) orelse {
             log.info("ignoring a malformed line in {s}", .{path});
             continue;
         };
+        if (count == records.len) {
+            log.info("ignoring extra records in {s}", .{path});
+            break;
+        }
+        records[count] = record;
         count += 1;
-    }
+    } else unreachable; // splitScalar yields at most text.len + 1 items before null.
     assert(count <= records.len);
     return count;
 }
@@ -135,6 +157,9 @@ pub fn line_decode(line: []const u8) ?Record {
 fn number_parse(comptime Number: type, field: ?[]const u8) ?Number {
     const text = field orelse return null;
     if (text.len == 0) return null;
+    for (text) |character| {
+        if (!std.ascii.isDigit(character)) return null;
+    }
     return std.fmt.parseInt(Number, text, 10) catch null;
 }
 
@@ -154,17 +179,33 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
     }, 0o600);
     if (linux.errno(opened) != .SUCCESS) return false;
     const fd: linux.fd_t = @intCast(opened);
-    defer _ = linux.close(fd);
+    var closed = false;
+    defer if (!closed) {
+        _ = linux.close(fd);
+    };
 
     var written: usize = 0;
-    for (0..bytes.len + 1) |_| {
-        if (written == bytes.len) return true;
+    for (0..bytes.len + 64) |_| {
+        if (written == bytes.len) break;
         const got = linux.write(fd, bytes[written..].ptr, bytes.len - written);
-        if (linux.errno(got) != .SUCCESS) return false;
-        if (got == 0) return false;
+        const write_errno = linux.errno(got);
+        if (write_errno == .INTR) continue;
+        if (write_errno != .SUCCESS or got == 0) {
+            _ = linux.unlink(path);
+            return false;
+        }
         written += got;
+    } else {
+        _ = linux.unlink(path);
+        return false;
     }
-    unreachable; // Each write moves at least one byte.
+    assert(written == bytes.len);
+    closed = true;
+    if (linux.errno(linux.close(fd)) != .SUCCESS) {
+        _ = linux.unlink(path);
+        return false;
+    }
+    return true;
 }
 
 const testing = std.testing;
@@ -204,9 +245,11 @@ test "line_encode and line_decode: what is written reads back the same" {
     }
 }
 
-test "line_decode: a name that is not valid UTF-8 is made safe, as a scan makes it" {
+test "line_decode: a name that is not valid, printable UTF-8 is made safe" {
     const decoded = line_decode("paused 1 2 3 4 a\xffb").?;
     try testing.expectEqualStrings("a?b", decoded.paused.process.name_slice());
+    const control = line_decode("paused 1 2 3 4 a\xc2\x9b\xe2\x80\xae").?;
+    try testing.expectEqualStrings("a?????", control.paused.process.name_slice());
 }
 
 test "line_decode: malformed lines are refused" {
@@ -216,6 +259,7 @@ test "line_decode: malformed lines are refused" {
         "paused x 2 3 4 name",
         "paused 0 2 3 4 name",
         "paused -5 2 3 4 name",
+        "paused +5 2 3 4 name",
         "paused 1 2 3 4",
         "paused 1 2 3 4 sixteen_letters_",
         "paused 1 2 3 99999999999 name",
@@ -225,6 +269,23 @@ test "line_decode: malformed lines are refused" {
         "resumed 1 2",
     };
     for (malformed) |line| try testing.expectEqual(null, line_decode(line));
+}
+
+test "records_decode: empty, blank and malformed lines do not hide valid records" {
+    // Empty and all-newline files decode to zero records without exhausting the line loop.
+    var records: [4]Record = undefined;
+    try testing.expectEqual(0, records_decode("", "/test/poomd.state", &records));
+    try testing.expectEqual(0, records_decode("\n", "/test/poomd.state", &records));
+    try testing.expectEqual(0, records_decode("\n\n", "/test/poomd.state", &records));
+
+    // More blank and malformed lines than records_max, followed by a valid paused record: the
+    // record must still be read rather than cut off by the record limit.
+    const blanks: [records_max + 2]u8 = @splat('\n');
+    const text = blanks ++ "garbage\n" ++ "paused 42 100 200 7 app\n";
+    const count = records_decode(text, "/test/poomd.state", &records);
+    try testing.expectEqual(1, count);
+    try testing.expectEqual(42, records[0].paused.process.identity.pid);
+    try testing.expectEqualStrings("app", records[0].paused.process.name_slice());
 }
 
 test "line_encode: the longest lines fit, at the widest numbers" {
