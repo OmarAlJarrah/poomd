@@ -48,9 +48,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .notification_id_last = 0,
         .schedule = .empty,
     };
-    if (sd_bus.sd_bus_add_object(bus, null, object_path, method_callback, &server_one) < 0) {
-        info("could not serve {s}", .{object_path});
-        return @backingInt(Exit.bus_missing);
+    const added = sd_bus.sd_bus_add_object(bus, null, object_path, method_callback, &server_one);
+    if (added < 0) {
+        info("could not serve {s} (errno {d})", .{ object_path, -added });
+        return @backingInt(Exit.object_refused);
     }
     info("serving {s}", .{bus_name});
 
@@ -280,6 +281,7 @@ const Exit = enum(u8) {
     name_taken = 4,
     disconnected = 5,
     name_refused = 6,
+    object_refused = 7,
 };
 
 /// Handles the messages that have come, at most `messages_per_wait_max`; false when the bus is
