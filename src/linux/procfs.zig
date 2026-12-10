@@ -52,6 +52,12 @@ pub const Status = struct {
     }
 };
 
+pub const FileRead = union(enum) {
+    ok: []const u8,
+    missing,
+    failed,
+};
+
 /// The most read calls for one small /proc file; procfs answers in one.
 const file_reads_max = 64;
 /// "/proc/" + the 10 digits of the largest PID + "/cgroup" + the terminating zero.
@@ -68,32 +74,70 @@ comptime {
 /// Reads a small file whole into `buffer`; null when it cannot be read, or fills the buffer
 /// and so may have been cut short.
 pub fn file_read(path: [*:0]const u8, buffer: []u8) ?[]const u8 {
-    assert(buffer.len > 0);
+    return switch (file_read_result(path, buffer)) {
+        .ok => |text| text,
+        .missing, .failed => null,
+    };
+}
+
+/// Like `file_read`, telling a missing file apart from one that could not be read.
+pub fn file_read_result(path: [*:0]const u8, buffer: []u8) FileRead {
     assert(path[0] == '/');
+    return file_read_at(linux.AT.FDCWD, path, buffer);
+}
+
+/// Opens `/proc/PID` as a directory descriptor, pinning the kernel's `struct pid` so that
+/// subsequent reads relative to it cannot cross onto a reused PID.
+pub fn dir_open(pid: linux.pid_t) ?linux.fd_t {
+    assert(pid > 0);
+    const path = std.mem.printSentinel(&path_buffer, "/proc/{d}", .{pid}, 0) catch unreachable;
+    assert(path.len < path_buffer.len);
+    const opened = linux.open(path, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    return @intCast(opened);
+}
+
+fn file_read_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) FileRead {
+    assert(buffer.len > 0);
+    if (dir_fd == linux.AT.FDCWD) {
+        assert(name[0] == '/');
+    } else {
+        assert(dir_fd >= 0);
+        assert(name[0] != '/');
+    }
 
     // Neither a symbolic link nor a FIFO in place of a file can redirect the read, or hang it.
-    const opened = linux.open(path, .{
+    const opened = linux.openat(dir_fd, name, .{
         .ACCMODE = .RDONLY,
         .NOFOLLOW = true,
         .NONBLOCK = true,
         .CLOEXEC = true,
     }, 0);
-    if (linux.errno(opened) != .SUCCESS) return null;
+    const open_errno = linux.errno(opened);
+    if (open_errno == .NOENT) return .missing;
+    if (open_errno != .SUCCESS) return .failed;
     const fd: linux.fd_t = @intCast(opened);
     defer _ = linux.close(fd);
 
     var length: usize = 0;
     for (0..file_reads_max) |_| {
         const got = linux.read(fd, buffer[length..].ptr, buffer.len - length);
-        if (linux.errno(got) != .SUCCESS) return null;
+        const read_errno = linux.errno(got);
+        if (read_errno == .INTR) continue;
+        if (read_errno != .SUCCESS) return .failed;
         if (got == 0) break;
         assert(got <= buffer.len - length);
         length += got;
-        if (length == buffer.len) return null;
-    } else return null;
+        if (length == buffer.len) return .failed;
+    } else return .failed;
 
     assert(length < buffer.len);
-    return buffer[0..length];
+    return .{ .ok = buffer[0..length] };
 }
 
 pub fn memory_read() ?Memory {
@@ -110,14 +154,34 @@ pub fn stat_read(pid: linux.pid_t) ?Stat {
     return stat_parse(text);
 }
 
-pub fn status_read(pid: linux.pid_t) ?Status {
-    const text = pid_file_read(pid, "status") orelse return null;
+/// The stat inside a `/proc/PID` directory descriptor; its name points into this module's buffer.
+pub fn stat_read_at(dir_fd: linux.fd_t) ?Stat {
+    const text = dir_file_read(dir_fd, "stat") orelse return null;
+    return stat_parse(text);
+}
+
+pub fn status_read_at(dir_fd: linux.fd_t) ?Status {
+    const text = dir_file_read(dir_fd, "status") orelse return null;
     return status_parse(text);
 }
 
 /// The cgroup line of `pid`, pointing into this module's buffer.
 pub fn cgroup_read(pid: linux.pid_t) ?[]const u8 {
     return pid_file_read(pid, "cgroup");
+}
+
+/// The cgroup line inside a `/proc/PID` directory descriptor, pointing into this module's buffer.
+pub fn cgroup_read_at(dir_fd: linux.fd_t) ?[]const u8 {
+    return dir_file_read(dir_fd, "cgroup");
+}
+
+fn dir_file_read(dir_fd: linux.fd_t, comptime name: [:0]const u8) ?[]const u8 {
+    comptime assert(name.len <= "cgroup".len);
+    assert(dir_fd >= 0);
+    return switch (file_read_at(dir_fd, name, &file_buffer)) {
+        .ok => |text| text,
+        .missing, .failed => null,
+    };
 }
 
 fn pid_file_read(pid: linux.pid_t, comptime name: []const u8) ?[]const u8 {
@@ -130,24 +194,27 @@ fn pid_file_read(pid: linux.pid_t, comptime name: []const u8) ?[]const u8 {
 }
 
 pub fn memory_parse(text: []const u8) ?Memory {
-    var memory = Memory{ .ram_bytes_total = 0, .ram_bytes_available = 0, .swap_bytes_free = 0 };
-    var found_count: u8 = 0;
+    var ram_bytes_total: ?u64 = null;
+    var ram_bytes_available: ?u64 = null;
+    var swap_bytes_free: ?u64 = null;
     var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
+    for (0..text.len + 2) |_| {
+        const line = lines.next() orelse break;
         if (number_after(line, "MemTotal:")) |kib| {
-            memory.ram_bytes_total = kib * 1024;
-            found_count += 1;
+            ram_bytes_total = std.math.mul(u64, kib, 1024) catch return null;
         }
         if (number_after(line, "MemAvailable:")) |kib| {
-            memory.ram_bytes_available = kib * 1024;
-            found_count += 1;
+            ram_bytes_available = std.math.mul(u64, kib, 1024) catch return null;
         }
         if (number_after(line, "SwapFree:")) |kib| {
-            memory.swap_bytes_free = kib * 1024;
-            found_count += 1;
+            swap_bytes_free = std.math.mul(u64, kib, 1024) catch return null;
         }
-    }
-    if (found_count != 3) return null;
+    } else unreachable; // splitScalar yields at most text.len + 1 items before null.
+    const memory = Memory{
+        .ram_bytes_total = ram_bytes_total orelse return null,
+        .ram_bytes_available = ram_bytes_available orelse return null,
+        .swap_bytes_free = swap_bytes_free orelse return null,
+    };
     if (memory.ram_bytes_total == 0) return null;
     if (memory.ram_bytes_available > memory.ram_bytes_total) return null;
 
@@ -162,19 +229,21 @@ pub fn status_parse(text: []const u8) ?Status {
     var status = Status{ .uids = @splat(0), .rss_anon_kib = 0, .rss_shmem_kib = 0, .swap_kib = 0 };
     var uids_found = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
+    for (0..text.len + 2) |_| {
+        const line = lines.next() orelse break;
         if (std.mem.startsWith(u8, line, "Uid:")) {
             var words = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t");
             for (&status.uids) |*uid| {
                 const word = words.next() orelse return null;
                 uid.* = std.fmt.parseInt(linux.uid_t, word, 10) catch return null;
             }
+            if (words.next() != null) return null;
             uids_found = true;
         }
         if (number_after(line, "RssAnon:")) |kib| status.rss_anon_kib = kib;
         if (number_after(line, "RssShmem:")) |kib| status.rss_shmem_kib = kib;
         if (number_after(line, "VmSwap:")) |kib| status.swap_kib = kib;
-    }
+    } else unreachable; // splitScalar yields at most text.len + 1 items before null.
     if (!uids_found) return null;
     assert(status.uids.len == 4);
     return status;
@@ -190,18 +259,18 @@ pub fn stat_parse(text: []const u8) ?Stat {
     if (name.len > name_length_max) return null;
     assert(name_end < text.len);
 
-    var fields = std.mem.tokenizeScalar(u8, text[name_end + 1 ..], ' ');
+    var fields = std.mem.tokenizeAny(u8, text[name_end + 1 ..], " \n");
     const state_field = fields.next() orelse return null;
     if (state_field.len != 1) return null;
-    var field_index: u32 = 1; // The state was field 0 after the name.
-    while (fields.next()) |field| : (field_index += 1) {
+    // The state was field 0 after the name; field 22 of /proc/PID/stat is index 19 here.
+    for (1..20) |field_index| {
+        const field = fields.next() orelse return null;
         if (field_index == 19) {
             const start_ticks = std.fmt.parseInt(u64, field, 10) catch return null;
             return .{ .name = name, .state = state_field[0], .start_ticks = start_ticks };
         }
     }
-    assert(field_index < 20);
-    return null;
+    unreachable; // The loop reaches 19 or returns early.
 }
 
 /// The first number after `key` when `line` starts with it, else null.
@@ -229,8 +298,15 @@ test memory_parse {
     try std.testing.expectEqual(27749516 * 1024, memory.ram_bytes_available);
     try std.testing.expectEqual(64963652 * 1024, memory.swap_bytes_free);
 
-    // Negative space: a missing field, and more available than total, are refused.
+    // Negative space: empty, blank, missing fields, duplicate keys masquerading as all three,
+    // overflowing KiB counts, and more available than total are refused.
+    try std.testing.expectEqual(null, memory_parse(""));
+    try std.testing.expectEqual(null, memory_parse("\n\n"));
     try std.testing.expectEqual(null, memory_parse("MemTotal: 5 kB\n"));
+    const duplicate = "MemTotal: 5 kB\nMemTotal: 5 kB\nMemTotal: 5 kB\n";
+    try std.testing.expectEqual(null, memory_parse(duplicate));
+    const overflow = "MemTotal: 18014398509481984 kB\nMemAvailable: 1 kB\nSwapFree: 0 kB\n";
+    try std.testing.expectEqual(null, memory_parse(overflow));
     const inconsistent = "MemTotal: 5 kB\nMemAvailable: 6 kB\nSwapFree: 1 kB\n";
     try std.testing.expectEqual(null, memory_parse(inconsistent));
 }
@@ -248,9 +324,12 @@ test status_parse {
     // A process without memory of its own, as a zombie, has no such lines: its size is none.
     try std.testing.expectEqual(0, status_parse("Uid:\t1\t1\t1\t1\n").?.size_bytes());
 
-    // Negative space: no Uid line, one with fewer than four IDs, and one that is not a number.
+    // Negative space: empty, blank, no Uid line, fewer or more than four IDs, and non-numeric.
+    try std.testing.expectEqual(null, status_parse(""));
+    try std.testing.expectEqual(null, status_parse("\n\n"));
     try std.testing.expectEqual(null, status_parse("Name:\tx\nState:\tR (running)\n"));
     try std.testing.expectEqual(null, status_parse("Uid:\t1000\t1000\t1000\n"));
+    try std.testing.expectEqual(null, status_parse("Uid:\t1000\t1000\t1000\t1000\t1000\n"));
     try std.testing.expectEqual(null, status_parse("Uid:\t1000\t1000\tx\t1000\n"));
 }
 
@@ -270,6 +349,10 @@ test stat_parse {
     const empty = "7 () S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0";
     try std.testing.expectEqualStrings("", stat_parse(empty).?.name);
 
+    // A file ending with a newline right after field 22 parses too.
+    const minimal = "7 (n) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 42\n";
+    try std.testing.expectEqual(42, stat_parse(minimal).?.start_ticks);
+
     // Negative space: too few fields, no name at all, a state of more than one letter, and a
     // name longer than the kernel keeps.
     try std.testing.expectEqual(null, stat_parse("4242 (short) S 1"));
@@ -278,4 +361,12 @@ test stat_parse {
     try std.testing.expectEqual(null, stat_parse(long_state));
     const long_name = "1 (sixteen_letters_) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0";
     try std.testing.expectEqual(null, stat_parse(long_name));
+}
+
+test "dir_open: reads cgroup, status and stat from this test's pinned /proc directory" {
+    const dir_fd = dir_open(linux.getpid()).?;
+    defer _ = linux.close(dir_fd);
+    try std.testing.expect(cgroup_read_at(dir_fd) != null);
+    try std.testing.expect(status_read_at(dir_fd) != null);
+    try std.testing.expect(stat_read_at(dir_fd) != null);
 }

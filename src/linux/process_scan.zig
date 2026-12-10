@@ -81,21 +81,21 @@ pub fn scan(filter: *const Filter, table: []Process) u32 {
     return count;
 }
 
-/// Whether the filter admits the process, whatever its state: for a process stopped already,
-/// which a scan skips.
-pub fn admitted(filter: *const Filter, pid: linux.pid_t) bool {
-    assert(pid > 0);
+/// Whether the filter admits the process with this identity, whatever its state: for a process
+/// stopped already, which a scan skips. Checking the start time too rejects a reused PID.
+pub fn admitted(filter: *const Filter, identity: process.Identity) bool {
+    assert(identity.pid > 0);
     var entry: Process = undefined;
-    _ = process_read(filter, pid, &entry) orelse return false;
-    assert(entry.identity.pid == pid);
+    _ = process_read(filter, identity.pid, &entry) orelse return false;
+    assert(entry.identity.pid == identity.pid);
     assert(entry.name_length > 0);
-    return true;
+    return entry.identity.eql(identity);
 }
 
 /// The kernel's name for a process, made safe to show and to record: a byte that is not part of
 /// valid, printable UTF-8 becomes '?', which keeps the length, and no name at all becomes "?".
 /// The kernel keeps 15 bytes of a name, which may cut a character in two; and a process may name
-/// itself anything, a newline or markup included.
+/// itself anything, a newline, control character or markup included.
 pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
     assert(raw.len <= name_length_max);
     if (raw.len == 0) {
@@ -108,11 +108,15 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
         const length = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
         if (length > 1 and index + length <= raw.len) {
             const sequence = raw[index..][0..length];
-            if (std.unicode.utf8ValidateSlice(sequence)) {
-                @memcpy(name[index..][0..length], sequence);
+            if (std.unicode.utf8Decode(sequence)) |codepoint| {
+                if (codepoint_printable(codepoint)) {
+                    @memcpy(name[index..][0..length], sequence);
+                } else {
+                    @memset(name[index..][0..length], '?');
+                }
                 index += length;
                 continue;
-            }
+            } else |_| {}
         }
         const byte = raw[index];
         name[index] = if (std.ascii.isPrint(byte)) byte else '?';
@@ -120,6 +124,25 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
     }
     assert(index == raw.len);
     return @intCast(raw.len);
+}
+
+/// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal:
+/// rejects C1 controls (such as 8-bit CSI), line and paragraph separators, bidirectional
+/// controls, invisible format characters, and Unicode noncharacters.
+fn codepoint_printable(codepoint: u21) bool {
+    assert(codepoint >= 0x80);
+    assert(codepoint <= 0x10FFFF);
+    return switch (codepoint) {
+        0x0080...0x009F => false, // C1 control characters (NEL, CSI, ...).
+        0x00AD => false, // Soft hyphen.
+        0x061C => false, // Arabic letter mark.
+        0x200B...0x200F => false, // Zero-width and directional marks.
+        0x2028...0x202E => false, // Line/paragraph separators and bidi overrides.
+        0x2060...0x2069 => false, // Word joiner, invisible operators, bidi isolates.
+        0xFDD0...0xFDEF => false, // Noncharacters.
+        0xFEFF => false, // Byte order mark / zero-width no-break space.
+        else => (codepoint & 0xFFFE) != 0xFFFE, // Plane-ending noncharacters.
+    };
 }
 
 /// Reads the processes named by one getdents64 batch into `table` after its first `count`
@@ -130,14 +153,17 @@ fn entries_scan(filter: *const Filter, entries: []const u8, table: []Process, co
 
     var count_new = count;
     var offset: usize = 0;
-    while (offset + name_offset < entries.len) {
+    for (0..entries.len) |_| {
+        if (offset + name_offset >= entries.len) break;
         const record: *align(1) const linux.dirent64 = @ptrCast(&entries[offset]);
         if (record.reclen <= name_offset) return count_new; // Corrupt: it would not advance.
         if (offset + record.reclen > entries.len) return count_new;
-        const name: [*:0]const u8 = @ptrCast(&entries[offset + name_offset]);
+        const name_bytes = entries[offset + name_offset .. offset + record.reclen];
+        const name = std.mem.sliceTo(name_bytes, 0);
         offset += record.reclen;
 
-        const pid = std.fmt.parseInt(linux.pid_t, std.mem.sliceTo(name, 0), 10) catch continue;
+        if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
+        const pid = std.fmt.parseInt(linux.pid_t, name, 10) catch continue;
         if (pid <= 0) continue;
         if (pid == filter.pid_own) continue;
         if (count_new == table.len) return count_new;
@@ -151,20 +177,27 @@ fn entries_scan(filter: *const Filter, entries: []const u8, table: []Process, co
 }
 
 /// Fills `entry` and returns the process's state when `filter` admits `pid`, by its cgroup, its
-/// user and its name; null when it does not, or cannot be read.
+/// user and its name; null when it does not, or cannot be read. After the cheap cgroup pre-check,
+/// all three files are read relative to one `/proc/PID` directory descriptor so a reused PID
+/// cannot pair one process's cgroup or size with another's identity.
 fn process_read(filter: *const Filter, pid: linux.pid_t, entry: *Process) ?process.State {
     assert(pid > 0);
     if (pid == filter.pid_own) return null;
 
     // Cheapest first: most processes on the system fail the cgroup.
-    const cgroup = procfs.cgroup_read(pid) orelse return null;
+    const cgroup_fast = procfs.cgroup_read(pid) orelse return null;
+    if (!cgroup_admitted(filter, cgroup_fast)) return null;
+
+    const dir_fd = procfs.dir_open(pid) orelse return null;
+    defer _ = linux.close(dir_fd);
+    const cgroup = procfs.cgroup_read_at(dir_fd) orelse return null;
     if (!cgroup_admitted(filter, cgroup)) return null;
-    const status = procfs.status_read(pid) orelse return null;
+    const status = procfs.status_read_at(dir_fd) orelse return null;
     for (status.uids) |uid| {
         if (uid != filter.uid) return null;
     }
     // The name points into procfs's buffer, which the next read reuses: it is copied at once.
-    const stat = procfs.stat_read(pid) orelse return null;
+    const stat = procfs.stat_read_at(dir_fd) orelse return null;
     entry.* = .{
         .identity = .{ .pid = pid, .start_ticks = stat.start_ticks },
         .size_bytes = status.size_bytes(),
@@ -179,16 +212,22 @@ fn process_read(filter: *const Filter, pid: linux.pid_t, entry: *Process) ?proce
     return process.state_from_letter(stat.state);
 }
 
-/// Whether the cgroup v2 path in `cgroup_file`, the "0::" line of /proc/PID/cgroup, is admitted.
+/// The cgroup v2 path in `cgroup_file`, the "0::" line of /proc/PID/cgroup, or null when none.
 /// It is the file's only line where cgroup v2 alone is mounted, and one of several on a hybrid
 /// system.
+fn cgroup_v2_path(cgroup_file: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, cgroup_file, '\n');
+    for (0..cgroup_lines_max) |_| {
+        const line = lines.next() orelse return null;
+        if (std.mem.startsWith(u8, line, "0::")) return line["0::".len..];
+    }
+    return null;
+}
+
+/// Whether the cgroup v2 path in `cgroup_file`, the "0::" line of /proc/PID/cgroup, is admitted.
 fn cgroup_admitted(filter: *const Filter, cgroup_file: []const u8) bool {
     assert(filter.cgroups_admitted.len > 0);
-    var lines = std.mem.splitScalar(u8, cgroup_file, '\n');
-    const path = for (0..cgroup_lines_max) |_| {
-        const line = lines.next() orelse return false;
-        if (std.mem.startsWith(u8, line, "0::")) break line["0::".len..];
-    } else return false;
+    const path = cgroup_v2_path(cgroup_file) orelse return false;
     if (filter.cgroup_required.len > 0) {
         if (std.mem.indexOf(u8, path, filter.cgroup_required) == null) return false;
     }
@@ -239,6 +278,11 @@ test name_sanitize {
         .{ .raw = "Isolated Web Co", .name = "Isolated Web Co" },
         .{ .raw = "\xd0\xbf\xd0\xb0", .name = "\xd0\xbf\xd0\xb0" }, // Two Cyrillic letters.
         .{ .raw = "\xd0\xbf\xd0", .name = "\xd0\xbf?" }, // The kernel cut the second in two.
+        .{ .raw = "a\xc2\x9bb", .name = "a??b" }, // C1 control: 8-bit CSI.
+        .{ .raw = "a\xc2\x85b", .name = "a??b" }, // C1 control: NEL.
+        .{ .raw = "a\xe2\x80\xa8b", .name = "a???b" }, // Unicode line separator.
+        .{ .raw = "a\xe2\x80\xaeb", .name = "a???b" }, // Right-to-left override.
+        .{ .raw = "\xef\xbb\xbfa", .name = "???a" }, // Byte order mark.
         .{ .raw = "a\nb\x7f", .name = "a?b?" },
         .{ .raw = "\xff\xfe", .name = "??" },
         .{ .raw = "", .name = "?" },
@@ -251,26 +295,31 @@ test name_sanitize {
     }
 }
 
-test "scan: finds this test's own process when its cgroup is admitted" {
-    // The test process is in some cgroup, of this user: admit exactly that cgroup, and find the
-    // process among the rest.
+var test_scan_table: [4096]Process = undefined;
+
+test "scan and admitted: find this test's own process, and reject a mismatched start time" {
+    // The test process is in some cgroup, of this user: admit its v2 cgroup, find the process
+    // among the rest, and verify that `admitted` checks start_ticks as well as PID.
     const pid = linux.getpid();
-    const cgroup_line = procfs.cgroup_read(pid).?;
-    var cgroup_buffer: [512]u8 = undefined;
-    const cgroup = cgroup_buffer[0 .. cgroup_line.len - 1]; // Without the newline.
-    @memcpy(cgroup, cgroup_line[0 .. cgroup_line.len - 1]);
-    var table: [4096]Process = undefined;
+    const cgroup_file = procfs.cgroup_read(pid).?;
+    const cgroup_src = cgroup_v2_path(cgroup_file).?;
+    var cgroup_buffer: [linux.PATH_MAX]u8 = undefined;
+    const cgroup = cgroup_buffer[0..cgroup_src.len];
+    @memcpy(cgroup, cgroup_src);
     const filter = Filter{
         .uid = linux.getuid(),
-        .pid_own = 1, // Not this process, so that the scan may admit it.
-        .cgroups_admitted = &.{cgroup[std.mem.indexOfScalar(u8, cgroup, '/').?..]},
+        .pid_own = if (pid == 1) 2 else 1, // Not this process, so that the scan may admit it.
+        .cgroups_admitted = &.{cgroup},
         .names_protected = &.{},
         .cgroup_required = "",
     };
-    const count = scan(&filter, &table);
-    var found = false;
-    for (table[0..count]) |entry| {
-        if (entry.identity.pid == pid) found = true;
+    const count = scan(&filter, &test_scan_table);
+    var identity_found: ?process.Identity = null;
+    for (test_scan_table[0..count]) |entry| {
+        if (entry.identity.pid == pid) identity_found = entry.identity;
     }
-    try std.testing.expect(found);
+    const identity = identity_found.?;
+    try std.testing.expect(admitted(&filter, identity));
+    const reused = process.Identity{ .pid = pid, .start_ticks = identity.start_ticks + 1 };
+    try std.testing.expect(!admitted(&filter, reused));
 }

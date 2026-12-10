@@ -191,7 +191,7 @@ pub const Desktop = struct {
     /// never admits.
     fn process_admitted(desktop: *Desktop, identity: process.Identity) bool {
         assert(identity.pid > 0);
-        const admitted = process_scan.admitted(&desktop.filter, identity.pid);
+        const admitted = process_scan.admitted(&desktop.filter, identity);
         if (admitted) assert(identity.pid != desktop.filter.pid_own);
         return admitted;
     }
