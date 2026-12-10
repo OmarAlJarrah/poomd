@@ -229,7 +229,7 @@ const LineNames = struct {
             if (names.index >= line.len) return null;
             const start = names.index;
             const character = line[start];
-            if (character == '"' or character == '\'') {
+            if (literal_opens(character)) {
                 names.index = literal_end(line, start);
                 continue;
             }
@@ -554,12 +554,14 @@ fn assertions_count(line: []const u8) u32 {
     for (0..code.len + 1) |_| {
         if (index >= code.len) break;
         const character = code[index];
-        if (character == '"' or character == '\'') {
+        if (literal_opens(character)) {
             index = literal_end(code, index);
             continue;
         }
         if (std.mem.startsWith(u8, code[index..], assertion_marker)) {
-            const boundary = index == 0 or !LineNames.name_character(code[index - 1]);
+            // The name itself, not the end of a longer one such as my_assert(.
+            var boundary = true;
+            if (index > 0) boundary = !LineNames.name_character(code[index - 1]);
             if (boundary) count += 1;
             index += assertion_marker.len;
             continue;
@@ -671,7 +673,7 @@ fn comment_index(trimmed: []const u8) ?usize {
     for (0..trimmed.len + 1) |_| {
         if (index >= trimmed.len) return null;
         const character = trimmed[index];
-        if (character == '"' or character == '\'') {
+        if (literal_opens(character)) {
             index = literal_end(trimmed, index);
         } else if (std.mem.startsWith(u8, trimmed[index..], "//")) {
             return index;
@@ -679,6 +681,14 @@ fn comment_index(trimmed: []const u8) ?usize {
             index += 1;
         }
     } else unreachable; // Each pass moves on by a character at least.
+}
+
+/// Whether `character` opens a string or character literal.
+fn literal_opens(character: u8) bool {
+    return switch (character) {
+        '"', '\'' => true,
+        else => false,
+    };
 }
 
 /// Where the string or character literal that opens at `start` ends: past its closing quote, or
