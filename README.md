@@ -5,9 +5,9 @@ poomd pauses the process that is filling your memory, then asks what to do with 
 When RAM available falls below 15% and keeps falling, poomd pauses the process that grew the most
 in the last few seconds (SIGSTOP), with any that grew alike, and the next ones if memory still
 falls. A paused process keeps the memory it has but takes no more. Workers with the same name
-paused together appear in one notification that lists each member's growth and how much RAM is
-left, and offers **Kill it** (**Kill all**), **Resume** (**Resume all**) or **Open System
-Monitor**, staying until you answer.
+paused together appear in one notification that lists each member's growth, its command line,
+working directory, application and how much RAM is left, and offers **Kill it** (**Kill all**),
+**Resume** (**Resume all**) or **Open System Monitor**, staying until you answer.
 
 It is a small daemon for a Linux desktop session, written in Zig, that locks its own memory and
 allocates nothing while it runs.

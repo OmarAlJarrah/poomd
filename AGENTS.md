@@ -39,7 +39,7 @@ Small blocks, each with one job and its own tests.
 | `src/log.zig` | One line on standard error, silent in tests. |
 | `src/integration_grower.zig` | The integration tests' grower, which refuses to run without a cap on its memory and swap. |
 | `src/integration_notifications.zig` | The integration tests' stand-in notification server, for a private bus. |
-| `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
+| `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and printable text sanitizing), `process_describe` (command line, working directory, and cgroup application), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
 | `testdata/tidy-planted.zig` | Tidy's rules broken on purpose, for tidy's own test. Nothing compiles it. |
@@ -112,9 +112,10 @@ Every change keeps these; each is there for a reason in the README.
 - **Only the server answers.** The bus delivers ActionInvoked and NotificationClosed only from
   the owner of `org.freedesktop.Notifications`: the match rules name it as the sender. Without
   that, any client of the bus, a sandboxed one included, could press a button.
-- **Names are input.** A process names itself, with any bytes. `process_scan.name_sanitize`
-  makes a name valid, printable UTF-8 where it is read, from /proc or from the state file, and
-  the notification's body escapes it as markup.
+- **Names are input.** A process names itself, with any bytes, and its command line, working
+  directory and unit name are input too. `process_scan.text_sanitize` (and `name_sanitize`)
+  makes each valid, printable UTF-8 where it is read, from /proc or from the state file, and the
+  notification's body escapes it as markup.
 
 ## Style: TigerStyle
 
