@@ -287,7 +287,7 @@ pub const Client = struct {
         // Every pass over received messages ends by closing the strangers' notifications.
         assert(client.strangers.count == 0);
         if (client.pending.full()) {
-            if (!client.pending_evict()) return null;
+            if (!client.notify_send_pending_evict()) return null;
         }
         const message = client.notify_message(notification) orelse return null;
         defer _ = sd_bus.sd_bus_message_unref(message);
@@ -313,7 +313,7 @@ pub const Client = struct {
     /// that has left the name, whose reply sd-bus then drops; false when it went to the server
     /// that has the name. The oldest goes first: a call sent as the name changed hands may have
     /// reached the server that has it now, and such a call is the newest of those sent before.
-    fn pending_evict(client: *Client) bool {
+    fn notify_send_pending_evict(client: *Client) bool {
         assert(client.pending.count > 0);
         var oldest: u32 = 0;
         for (client.pending.slice(), 0..) |entry, index| {
@@ -367,7 +367,8 @@ pub const Client = struct {
         return notification_id;
     }
 
-    /// Records a notification that a server without the name showed, for `strangers_close`.
+    /// Records a notification that a server without the name showed, which the pass over
+    /// received messages closes once it ends.
     fn reply_take_stranger_record(client: *Client, reply: *Message, notification_id: u32) void {
         assert(notification_id > 0);
         // The reply took its call out of `pending`, which leaves room for it here.
@@ -388,7 +389,7 @@ pub const Client = struct {
 
     /// Closes each notification in `strangers` at the server that showed it, without waiting,
     /// and forgets them all: one that cannot be closed now never can be, and is counted.
-    fn strangers_close(client: *Client) void {
+    fn received_process_strangers_close(client: *Client) void {
         for (client.strangers.slice()) |*stranger| {
             const length = stranger.server_length;
             assert(length > 0);
@@ -484,7 +485,7 @@ pub const Client = struct {
             if (processed < 0) break .disconnected;
             if (processed == 0) break .connected;
         } else .connected;
-        client.strangers_close();
+        client.received_process_strangers_close();
         return received;
     }
 
