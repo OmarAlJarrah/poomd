@@ -4,10 +4,14 @@
 //! its call by the slot sd-bus is dispatching and answers with the call's request. Only
 //! `server_check` and `notify_call` wait for a reply, for use at startup and before exiting.
 //!
-//! The client follows the name's owner, from the reply to `server_check` and then from the
-//! bus's NameOwnerChanged signals, so that a reply says whether the server that sent it still
-//! has the name. A notification that a server without the name showed can never be answered:
-//! the client closes it at that server, once the messages at hand are handled.
+//! The client follows the name's owner from the bus alone: its answer to GetNameOwner, asked
+//! while the owner is unknown, as at startup, and its NameOwnerChanged signals. Each carries
+//! the bus's own name as its sender, which no client can send under. A server's reply names no
+//! owner: sd-bus matches a reply to its call by serial alone, and a bus that delivers replies
+//! nobody asked for, as dbus-daemon does, lets any client send one first. So a reply only says
+//! whether the server that sent it has the name. A notification that a server without the name
+//! showed can never be answered: the client closes it at that server, once the messages at hand
+//! are handled.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -75,9 +79,10 @@ pub const pending_max = 32;
 const owner_length_max = 255;
 
 const destination = "org.freedesktop.Notifications";
-/// The bus's own name, which no client can own: it sends NameOwnerChanged, and answers with
-/// errors for a call that no server took.
+/// The bus's own name, which no client can own: it sends NameOwnerChanged, answers
+/// GetNameOwner, and answers with errors for a call that no server took.
 const bus_name = "org.freedesktop.DBus";
+const bus_object_path = "/org/freedesktop/DBus";
 const object_path = "/org/freedesktop/Notifications";
 const interface = "org.freedesktop.Notifications";
 
@@ -92,7 +97,7 @@ const match_closed = "type='signal',sender='" ++ destination ++ "',interface='" 
     "',path='" ++ object_path ++ "',member='NotificationClosed'";
 /// The bus itself sends this, under its own name, when the notification server starts or stops;
 /// another client can send poomd one too.
-const match_owner = "type='signal',sender='" ++ bus_name ++ "',path='/org/freedesktop/DBus'," ++
+const match_owner = "type='signal',sender='" ++ bus_name ++ "',path='" ++ bus_object_path ++ "'," ++
     "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ destination ++ "'";
 
 comptime {
@@ -148,6 +153,13 @@ pub const Client = struct {
     owner_buffer: [owner_length_max]u8,
     owner_length: u8,
     owner_known: bool,
+    /// The GetNameOwner call on its way, while the owner is unknown; null when none is.
+    owner_ask_slot: ?*sd_bus.Slot,
+    /// Whether the last answer to GetNameOwner left the owner unknown: an error, or another
+    /// client's. The next is asked at the next interval, by `owner_ask_retry`, not after the next
+    /// pass over received messages: each answer ends a wait, so that otherwise the bus, or the
+    /// other client, would set the pace.
+    owner_ask_failed: bool,
 
     /// Connects to the user's session bus; null when there is none.
     pub fn open(call_timeout_us: u64) ?Client {
@@ -172,6 +184,8 @@ pub const Client = struct {
             .owner_buffer = undefined,
             .owner_length = 0,
             .owner_known = false,
+            .owner_ask_slot = null,
+            .owner_ask_failed = false,
         };
     }
 
@@ -185,13 +199,15 @@ pub const Client = struct {
             _ = sd_bus.sd_bus_slot_unref(entry.slot);
         }
         client.pending.clear();
+        if (client.owner_ask_slot) |slot| _ = sd_bus.sd_bus_slot_unref(slot);
+        client.owner_ask_slot = null;
         client.match_slots_clear();
         _ = sd_bus.sd_bus_unref(client.bus);
     }
 
     /// Asks the server's name, which starts the server through D-Bus activation when it is not
-    /// running yet, and exercises the whole call path once. The server that answers is the one
-    /// that has the name.
+    /// running yet, and exercises the whole call path once. The reply's sender says nothing of
+    /// who has the name: another client could have sent it.
     pub fn server_check(client: *Client) bool {
         var message_new: ?*Message = null;
         const created = sd_bus.sd_bus_message_new_method_call(
@@ -217,10 +233,7 @@ pub const Client = struct {
             &fields[2],
             &fields[3],
         );
-        if (read <= 0) return false;
-        const sender = sd_bus.sd_bus_message_get_sender(reply) orelse return false;
-        client.owner_set(std.mem.span(sender));
-        return true;
+        return read > 0;
     }
 
     /// Follows the notification server's name to its new owner, from a NameOwnerChanged
@@ -229,11 +242,14 @@ pub const Client = struct {
         assert(client.owner_left_request_max <= client.request_last);
         const owner_left = if (change_read) |change| change.owner_left else true;
         if (owner_left) client.owner_left_request_max = client.request_last;
+        // A change is news from the bus itself: an unread one asks again at once.
+        client.owner_ask_failed = false;
         if (change_read) |change| {
             client.owner_set(change.owner_new);
         } else {
             // Only a bus that breaks the protocol sends a change poomd cannot read. No press
-            // counts until the next change, or the reply to a call sent since, names the owner.
+            // counts until the next change, or the bus's answer to the next pass's question,
+            // names the owner.
             client.owner_known = false;
         }
     }
@@ -248,26 +264,15 @@ pub const Client = struct {
         assert(client.owner_length == owner.len);
     }
 
-    /// Whether the server that has the name sent the reply to call `request`. The bus delivers
-    /// to poomd only the replies to its own calls, from the connections it called.
-    ///
-    /// With the owner unknown, after a change poomd could not read, a call sent since went to
-    /// the name's owner, and the bus delivers a later change before the reply, as it sends it
-    /// first: the reply's server is the owner, which the client learns from it. A call sent
-    /// before may have gone to a server that has left the name, and the bus itself answers with
-    /// errors for a call that no server took.
-    fn reply_from_owner(client: *Client, request: u64, message: ?*Message) bool {
+    /// Whether the server that has the name sent the reply to call `request`: false with the
+    /// owner unknown, which the bus answers about before a server can reply to a call sent
+    /// since, as it answers at once.
+    fn reply_from_owner(client: *const Client, request: u64, message: ?*Message) bool {
         assert(request > 0);
         assert(request <= client.request_last);
         const reply = message orelse return false;
-        if (client.owner_known) {
-            return sender_is(reply, client.owner_buffer[0..client.owner_length]);
-        }
-        if (request <= client.owner_left_request_max) return false;
-        if (sender_is(reply, bus_name)) return false;
-        const sender = sd_bus.sd_bus_message_get_sender(reply) orelse return false;
-        client.owner_set(std.mem.span(sender));
-        return client.owner_known;
+        if (!client.owner_known) return false;
+        return sender_is(reply, client.owner_buffer[0..client.owner_length]);
     }
 
     /// Whether the server that has the name sent a signal; false with the owner unknown, so
@@ -497,7 +502,49 @@ pub const Client = struct {
             if (processed == 0) break .connected;
         } else .connected;
         client.received_process_strangers_close();
+        if (received == .connected) client.owner_ask();
         return received;
+    }
+
+    /// Asks the bus again which connection has the server's name, after an answer that left it
+    /// unknown: once an interval, from the loop.
+    pub fn owner_ask_retry(client: *Client) void {
+        client.owner_ask_failed = false;
+        client.owner_ask();
+    }
+
+    /// Asks the bus which connection has the server's name, while the owner is unknown and no
+    /// such question is on its way, or failed. One that cannot be sent is asked again after the
+    /// next pass.
+    fn owner_ask(client: *Client) void {
+        if (client.owner_known) return;
+        if (client.owner_ask_slot != null) return;
+        if (client.owner_ask_failed) return;
+        var message_new: ?*Message = null;
+        const created = sd_bus.sd_bus_message_new_method_call(
+            client.bus,
+            &message_new,
+            bus_name,
+            bus_object_path,
+            bus_name,
+            "GetNameOwner",
+        );
+        if (created < 0) return;
+        const message = message_new.?;
+        defer _ = sd_bus.sd_bus_message_unref(message);
+        if (sd_bus.sd_bus_message_append(message, "s", destination.ptr) < 0) return;
+        var slot: ?*sd_bus.Slot = null;
+        const sent = sd_bus.sd_bus_call_async(
+            client.bus,
+            &slot,
+            message,
+            owner_ask_callback,
+            client,
+            client.call_timeout_us,
+        );
+        if (sent < 0) return;
+        assert(slot != null); // sd-bus sets the slot whenever it sends.
+        client.owner_ask_slot = slot;
     }
 
     /// After a failed wait, which may be interrupted: whether the bus is ready, or closing/gone.
@@ -627,6 +674,35 @@ fn sender_is(message: *Message, name: []const u8) bool {
     assert(name.len <= owner_length_max);
     const sender = sd_bus.sd_bus_message_get_sender(message) orelse return false;
     return std.mem.eql(u8, std.mem.span(sender), name);
+}
+
+/// The bus's answer to `owner_ask`, which names the owner, or says that none has the name. The
+/// bus answers in order with its signals: a change read before is older than the answer.
+fn owner_ask_callback(message: ?*Message, userdata: ?*anyopaque, _: ?*Error) callconv(.c) c_int {
+    assert(userdata != null);
+    const client: *Client = @ptrCast(@alignCast(userdata.?));
+    assert(client.owner_ask_slot != null);
+    _ = sd_bus.sd_bus_slot_unref(client.owner_ask_slot);
+    client.owner_ask_slot = null;
+    if (owner_ask_callback_owner(message)) |owner| client.owner_set(owner);
+    client.owner_ask_failed = !client.owner_known;
+    return 0;
+}
+
+/// The owner that the bus's answer names, empty for none; null when it names none. An answer
+/// from another client counts for nothing: sd-bus took it for the bus's by its serial alone, and
+/// drops the bus's own. Nor does an error other than NameHasNoOwner, whose body, a string too,
+/// is its text: sd-bus sends its own "Method call timed out" under the bus's name.
+fn owner_ask_callback_owner(message: ?*Message) ?[]const u8 {
+    const answer = message orelse return null;
+    if (!sender_is(answer, bus_name)) return null;
+    if (sd_bus.sd_bus_message_is_method_error(answer, bus_name ++ ".Error.NameHasNoOwner") > 0) {
+        return "";
+    }
+    if (sd_bus.sd_bus_message_is_method_error(answer, null) != 0) return null;
+    var owner: [*:0]const u8 = undefined;
+    if (sd_bus.sd_bus_message_read(answer, "s", &owner) <= 0) return null;
+    return std.mem.span(owner);
 }
 
 /// The change a NameOwnerChanged signal reports for the notification server; null when it is

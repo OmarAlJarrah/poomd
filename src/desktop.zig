@@ -193,6 +193,7 @@ pub const Desktop = struct {
         assert(deadline_ms > 0);
         assert(desktop.events.count == 0);
         desktop.wait_until_counts_log();
+        desktop.client.owner_ask_retry();
         for (0..wait_wakes_max) |_| {
             const now_ms = clock.monotonic_ms();
             const remaining_ms = if (now_ms < deadline_ms) deadline_ms - now_ms else 0;
