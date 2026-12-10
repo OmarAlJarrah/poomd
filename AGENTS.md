@@ -109,7 +109,7 @@ Every change keeps these; each is there for a reason in the README.
   A callback acts on nothing: beyond its event, it keeps only books, which the loop reads once
   the callbacks are done. They are the client's, the slot of a call answered, the owner of the
   server's name and a notification to close at a server that has left the name, and the desktop's
-  count of the button presses it refused. Nothing in the loop blocks: notifications are sent
+  counts of the button presses it ignored. Nothing in the loop blocks: notifications are sent
   asynchronously.
 - **Identity, not PID.** A process is its PID and start time. Signals go through a pidfd, after
   the start time is checked, so a reused PID is never signalled.
