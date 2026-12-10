@@ -47,10 +47,19 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     assert(length <= text_length_max);
     if (!file_write(path_new, text_buffer[0..length])) return false;
     if (linux.errno(linux.rename(path_new, path)) != .SUCCESS) {
-        _ = linux.unlink(path_new);
+        new_remove(path_new);
         return false;
     }
     return true;
+}
+
+/// Removes the new file that a failed save leaves, so that none lies about half written.
+fn new_remove(path_new: [:0]const u8) void {
+    assert(path_new[0] == '/');
+    const removed = linux.errno(linux.unlink(path_new));
+    if (removed != .SUCCESS) {
+        log.info("could not remove {s} ({s})", .{ path_new, @tagName(removed) });
+    }
 }
 
 pub const Paths = struct {
@@ -230,29 +239,27 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
         _ = linux.close(fd);
     };
 
+    // Whether every byte went out decides, not how the loop ended: the last pass may be the one
+    // that writes the last bytes.
     var written: usize = 0;
     for (0..bytes.len + 64) |_| {
         if (written == bytes.len) break;
         const got = linux.write(fd, bytes[written..].ptr, bytes.len - written);
         const write_errno = linux.errno(got);
         if (write_errno == .INTR) continue;
-        if (write_errno != .SUCCESS) {
-            _ = linux.unlink(path);
-            return false;
-        }
-        if (got == 0) {
-            _ = linux.unlink(path);
-            return false;
-        }
+        if (write_errno != .SUCCESS) break;
+        if (got == 0) break;
+        assert(got <= bytes.len - written);
         written += got;
-    } else {
-        _ = linux.unlink(path);
+    }
+    assert(written <= bytes.len);
+    if (written < bytes.len) {
+        new_remove(path);
         return false;
     }
-    assert(written == bytes.len);
     closed = true;
     if (linux.errno(linux.close(fd)) != .SUCCESS) {
-        _ = linux.unlink(path);
+        new_remove(path);
         return false;
     }
     return true;
