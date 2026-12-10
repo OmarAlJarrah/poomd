@@ -31,6 +31,8 @@ const line_length_max: u32 = @max(paused_line_length_max, spared_line_length_max
 const text_length_max = records_max * line_length_max;
 
 var text_buffer: [text_length_max + 1]u8 = undefined;
+/// What this file's buffer takes, for main to hold poomd's static memory to its limit.
+pub const buffers_bytes = @sizeOf(@TypeOf(text_buffer));
 
 /// Writes the records to a new file beside `path`, then renames it over `path`, so that a
 /// reader sees the old file or the new one, never a part of one.
@@ -44,29 +46,122 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     }
     assert(length <= text_length_max);
     if (!file_write(path_new, text_buffer[0..length])) return false;
-    return linux.errno(linux.rename(path_new, path)) == .SUCCESS;
+    if (linux.errno(linux.rename(path_new, path)) != .SUCCESS) {
+        save_new_remove(path_new);
+        return false;
+    }
+    return true;
 }
 
-/// Reads the file's records into `records`; returns how many, 0 when there is no file. Lines
-/// that do not parse are skipped: a person may have edited the file.
-pub fn load(path: [:0]const u8, records: []Record) u32 {
+/// Removes the new file that a failed save leaves, so that none lies about half written.
+fn save_new_remove(path_new: [:0]const u8) void {
+    assert(path_new[0] == '/');
+    const removed = linux.errno(linux.unlink(path_new));
+    if (removed != .SUCCESS) {
+        log.info("could not remove {s} ({s})", .{ path_new, @tagName(removed) });
+    }
+}
+
+pub const Paths = struct {
+    path: [:0]const u8,
+    /// Beside `path`: where a file that exists but cannot be read is moved.
+    path_unreadable: [:0]const u8,
+};
+
+/// Reads the file's records into `records`; returns how many, 0 when there is no file or it
+/// cannot be read. Lines that do not parse are skipped: a person may have edited the file.
+///
+/// A file that cannot be read is moved aside rather than left where the next save replaces it:
+/// it may name processes that a run before this one left paused, which a person can still find
+/// there. When it cannot be moved, its directory most likely refuses the save as well.
+pub fn load(paths: Paths, records: []Record) u32 {
+    assert(records.len > 0);
+    assert(records.len <= records_max);
+    assert(std.mem.startsWith(u8, paths.path_unreadable, paths.path));
+    assert(paths.path_unreadable.len > paths.path.len);
+
+    const text = switch (procfs.file_read_result(paths.path, &text_buffer)) {
+        .ok => |text| text,
+        .missing => return 0,
+        .failed => {
+            // The processes it lists as paused stay stopped, and nothing asks about them: a scan
+            // skips stopped processes, which may be someone else's. Issue #20 tracks the fix.
+            load_unreadable_set_aside(paths);
+            return 0;
+        },
+    };
+    return load_records_decode(.{ .text = text, .path = paths.path, .records = records });
+}
+
+/// Moves an unreadable file aside. An earlier one there gives way, and the log says so: of the
+/// two, the newer names the processes more likely to be paused still.
+fn load_unreadable_set_aside(paths: Paths) void {
+    assert(paths.path_unreadable.len > paths.path.len);
+    const fd = linux.AT.FDCWD;
+    const flags = linux.RENAME{ .NOREPLACE = true, .EXCHANGE = false, .WHITEOUT = false };
+    const moved = linux.renameat2(fd, paths.path, fd, paths.path_unreadable, flags);
+    var moved_errno = linux.errno(moved);
+    if (moved_errno == .SUCCESS) {
+        log.info("could not read {s}; moved it to {s}", .{ paths.path, paths.path_unreadable });
+        return;
+    }
+    // EXIST: an earlier file is there, which the newer replaces. INVAL: the file system cannot
+    // rename without replacing, so a plain rename is the only one it has. Either way, the error
+    // to log is the plain rename's.
+    const replacing = moved_errno == .EXIST;
+    switch (moved_errno) {
+        .EXIST, .INVAL => {
+            moved_errno = linux.errno(linux.rename(paths.path, paths.path_unreadable));
+            if (moved_errno == .SUCCESS) {
+                const replaced: []const u8 = if (replacing) ", replacing an earlier one" else "";
+                log.info("could not read {s}; moved it to {s}{s}", .{
+                    paths.path, paths.path_unreadable, replaced,
+                });
+                return;
+            }
+        },
+        else => {},
+    }
+    assert(moved_errno != .SUCCESS);
+    log.info("could not read {s}, nor move it aside ({s}); the next save replaces it", .{
+        paths.path, @tagName(moved_errno),
+    });
+}
+
+/// The records in `text`, read from `path`, which only the log names.
+fn load_records_decode(options: struct {
+    text: []const u8,
+    path: []const u8,
+    records: []Record,
+}) u32 {
+    const text = options.text;
+    const records = options.records;
     assert(records.len > 0);
     assert(records.len <= records_max);
 
-    const text = procfs.file_read(path, &text_buffer) orelse return 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var count: u32 = 0;
-    for (0..records_max + 1) |_| {
+    // Counted and logged once: a damaged file may hold thousands of malformed lines.
+    var malformed_count: u32 = 0;
+    for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
-        if (count == records.len) break;
         if (line.len == 0) continue;
-        records[count] = line_decode(line) orelse {
-            log.info("ignoring a malformed line in {s}", .{path});
+        const record = line_decode(line) orelse {
+            malformed_count += 1;
             continue;
         };
+        if (count == records.len) {
+            log.info("ignoring extra records in {s}", .{options.path});
+            break;
+        }
+        records[count] = record;
         count += 1;
+    } else unreachable; // splitScalar yields at most text.len + 1 items before null.
+    if (malformed_count > 0) {
+        log.info("ignoring {d} malformed lines in {s}", .{ malformed_count, options.path });
     }
     assert(count <= records.len);
+    assert(count + malformed_count <= text.len);
     return count;
 }
 
@@ -135,6 +230,9 @@ pub fn line_decode(line: []const u8) ?Record {
 fn number_parse(comptime Number: type, field: ?[]const u8) ?Number {
     const text = field orelse return null;
     if (text.len == 0) return null;
+    for (text) |character| {
+        if (!std.ascii.isDigit(character)) return null;
+    }
     return std.fmt.parseInt(Number, text, 10) catch null;
 }
 
@@ -143,7 +241,8 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
     assert(bytes.len <= text_length_max);
 
     // A symbolic link in place of the file fails the open rather than redirect the write, and a
-    // FIFO fails it rather than hang poomd until something reads.
+    // FIFO fails it rather than hang poomd until something reads. Anything but a regular file
+    // there, these two included, then fails every save until removed, which issue #21 tracks.
     const opened = linux.open(path, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
@@ -154,17 +253,36 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
     }, 0o600);
     if (linux.errno(opened) != .SUCCESS) return false;
     const fd: linux.fd_t = @intCast(opened);
-    defer _ = linux.close(fd);
+    var closed = false;
+    defer if (!closed) {
+        _ = linux.close(fd);
+    };
 
+    // Whether every byte went out decides, not how the loop ended: the last pass may be the one
+    // that writes the last bytes.
     var written: usize = 0;
-    for (0..bytes.len + 1) |_| {
-        if (written == bytes.len) return true;
+    for (0..bytes.len + 64) |_| {
+        if (written == bytes.len) break;
         const got = linux.write(fd, bytes[written..].ptr, bytes.len - written);
-        if (linux.errno(got) != .SUCCESS) return false;
-        if (got == 0) return false;
+        const write_errno = linux.errno(got);
+        if (write_errno == .INTR) continue;
+        if (write_errno != .SUCCESS) break;
+        if (got == 0) break;
+        // The kernel's count is input: more than was asked is a failed write, not progress.
+        if (got > bytes.len - written) break;
         written += got;
     }
-    unreachable; // Each write moves at least one byte.
+    assert(written <= bytes.len);
+    if (written < bytes.len) {
+        save_new_remove(path);
+        return false;
+    }
+    closed = true;
+    if (linux.errno(linux.close(fd)) != .SUCCESS) {
+        save_new_remove(path);
+        return false;
+    }
+    return true;
 }
 
 const testing = std.testing;
@@ -204,9 +322,13 @@ test "line_encode and line_decode: what is written reads back the same" {
     }
 }
 
-test "line_decode: a name that is not valid UTF-8 is made safe, as a scan makes it" {
+test "line_decode: a name that is not valid, printable UTF-8 is made safe" {
+    // A person may edit the file: an invalid byte, a C1 control and a bidirectional override in
+    // a recorded name each become '?', byte for byte, as a scan makes them.
     const decoded = line_decode("paused 1 2 3 4 a\xffb").?;
     try testing.expectEqualStrings("a?b", decoded.paused.process.name_slice());
+    const control = line_decode("paused 1 2 3 4 a\xc2\x9b\xe2\x80\xae").?;
+    try testing.expectEqualStrings("a?????", control.paused.process.name_slice());
 }
 
 test "line_decode: malformed lines are refused" {
@@ -216,6 +338,7 @@ test "line_decode: malformed lines are refused" {
         "paused x 2 3 4 name",
         "paused 0 2 3 4 name",
         "paused -5 2 3 4 name",
+        "paused +5 2 3 4 name",
         "paused 1 2 3 4",
         "paused 1 2 3 4 sixteen_letters_",
         "paused 1 2 3 99999999999 name",
@@ -225,6 +348,25 @@ test "line_decode: malformed lines are refused" {
         "resumed 1 2",
     };
     for (malformed) |line| try testing.expectEqual(null, line_decode(line));
+}
+
+test "load_records_decode: empty, blank and malformed lines do not hide valid records" {
+    // Empty and all-newline files decode to zero records without exhausting the line loop.
+    var records: [4]Record = undefined;
+    const path = "/test/poomd.state";
+    inline for (.{ "", "\n", "\n\n" }) |empty| {
+        const decoded = load_records_decode(.{ .text = empty, .path = path, .records = &records });
+        try testing.expectEqual(0, decoded);
+    }
+
+    // More blank and malformed lines than records_max, followed by a valid paused record: the
+    // record must still be read rather than cut off by the record limit.
+    const blanks: [records_max + 2]u8 = @splat('\n');
+    const text = blanks ++ "garbage\n" ++ "paused 42 100 200 7 app\n";
+    const count = load_records_decode(.{ .text = text, .path = path, .records = &records });
+    try testing.expectEqual(1, count);
+    try testing.expectEqual(42, records[0].paused.process.identity.pid);
+    try testing.expectEqualStrings("app", records[0].paused.process.name_slice());
 }
 
 test "line_encode: the longest lines fit, at the widest numbers" {

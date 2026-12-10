@@ -30,6 +30,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return @backingInt(Exit.bus_missing);
     }
     const bus = bus_opened.?;
+    defer _ = sd_bus.sd_bus_flush_close_unref(bus);
     const requested = sd_bus.sd_bus_request_name(bus, bus_name, 0);
     if (requested < 0) {
         // Without SD_BUS_NAME_QUEUE, EEXIST says that another connection owns the name; any
@@ -48,6 +49,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .notification_id_last = 0,
         .schedule = .empty,
     };
+    defer server_one.schedule.deinit();
     const added = sd_bus.sd_bus_add_object(bus, null, object_path, method_callback, &server_one);
     if (added < 0) {
         info("could not serve {s} (errno {d})", .{ object_path, -added });
@@ -68,7 +70,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         if (sd_bus.sd_bus_flush(bus) < 0) return @backingInt(Exit.disconnected);
         if (sd_bus.sd_bus_wait(bus, wait_ms * std.time.us_per_ms) < 0) {
-            return @backingInt(Exit.disconnected);
+            if (sd_bus.sd_bus_is_ready(bus) <= 0) return @backingInt(Exit.disconnected);
         }
     }
     return @backingInt(Exit.done);
@@ -157,6 +159,15 @@ const Schedule = struct {
         }
         assert(index == schedule.count);
     }
+
+    /// Releases every pending Notify call reference still held when the server stops.
+    fn deinit(schedule: *Schedule) void {
+        assert(schedule.count <= due_max);
+        for (schedule.entries[0..schedule.count]) |due| {
+            if (due.call) |call| _ = sd_bus.sd_bus_message_unref(call);
+        }
+        schedule.count = 0;
+    }
 };
 
 const Server = struct {
@@ -180,7 +191,7 @@ const Server = struct {
             &summary,
             &body,
         );
-        if (read < 0) return read;
+        if (read <= 0) return method_read_error(read);
 
         server.notification_id_last += 1;
         const notification_id = server.notification_id_last;
@@ -193,7 +204,8 @@ const Server = struct {
         };
         if (!server.schedule.add(due)) {
             info("Notify {d}: too many pending; answered at once", .{notification_id});
-            return sd_bus.sd_bus_reply_method_return(call, "u", @as(c_uint, notification_id));
+            const id: c_uint = notification_id;
+            return reply_handled(sd_bus.sd_bus_reply_method_return(call, "u", id));
         }
         const held = sd_bus.sd_bus_message_ref(call); // Released once it is answered.
         assert(held == call);
@@ -204,7 +216,7 @@ const Server = struct {
     fn close(server: *Server, call: *Message) c_int {
         var notification_id: c_uint = 0;
         const read = sd_bus.sd_bus_message_read(call, "u", &notification_id);
-        if (read < 0) return read;
+        if (read <= 0) return method_read_error(read);
         const count_before = server.schedule.count;
         if (notification_id > 0) server.schedule.presses_cancel(notification_id);
         assert(server.schedule.count <= count_before);
@@ -227,7 +239,7 @@ const Server = struct {
         // The call is answered. A failure here returned to sd-bus would answer it a second time,
         // with an error, so it is only logged.
         if (emitted < 0) info("could not emit {s} for {d} (errno {d})", .{ member, id, -emitted });
-        return replied;
+        return 1;
     }
 
     /// Answers a Notify call that is due, then schedules its press.
@@ -310,7 +322,7 @@ fn method_callback(
     if (method_is(call, "GetServerInformation")) {
         const fields = [4][*:0]const u8{ "integration-notifications", "poomd", "1", "1.2" };
         const types = "ssss";
-        return sd_bus.sd_bus_reply_method_return(
+        const replied = sd_bus.sd_bus_reply_method_return(
             call,
             types,
             fields[0],
@@ -318,10 +330,20 @@ fn method_callback(
             fields[2],
             fields[3],
         );
+        return reply_handled(replied);
     }
     if (method_is(call, "Notify")) return server.notify(call);
     if (method_is(call, "CloseNotification")) return server.close(call);
     return 0; // Not one it serves: sd-bus answers that the method is unknown.
+}
+
+fn method_read_error(read: c_int) c_int {
+    assert(read <= 0);
+    return if (read < 0) read else -@as(c_int, @backingInt(std.os.linux.E.INVAL));
+}
+
+fn reply_handled(replied: c_int) c_int {
+    return if (replied < 0) replied else 1;
 }
 
 fn method_is(call: *Message, comptime member: [:0]const u8) bool {
@@ -398,4 +420,6 @@ test Schedule {
         try std.testing.expect(schedule.add(.{ .notification_id = id, .due_ms = 0, .call = null }));
     }
     try std.testing.expect(!schedule.add(.{ .notification_id = 99, .due_ms = 0, .call = null }));
+    schedule.deinit();
+    try std.testing.expectEqual(0, schedule.count);
 }

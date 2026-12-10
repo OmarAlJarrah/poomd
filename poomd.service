@@ -1,5 +1,6 @@
-# poomd's user unit. `zig build --prefix ~/.local` installs poomd where ExecStart expects it, and
-# this file in ~/.local/share/systemd/user, where systemd looks for user units.
+# poomd's user unit. `zig build -Doptimize=ReleaseSafe --prefix ~/.local` installs poomd where
+# ExecStart expects it, and this file in ~/.local/share/systemd/user, where systemd looks for user
+# units.
 [Unit]
 Description=poomd: pauses the process filling memory, and asks what to do with it
 Documentation=https://github.com/OmarAlJarrah/poomd

@@ -17,16 +17,18 @@
 //!
 //! The cost, roughly: a check reads /proc/meminfo every 500 ms. Only when RAM available is
 //! within twice the threshold, now or by the next check, does it scan /proc: the cgroup file of
-//! every process on the system, kernel threads included, then the status and stat files of those
-//! in app.slice and background.slice, two reads a file. Each of the two scan tables takes
-//! 192 KiB: 4096 processes of 40 bytes, and beside each its size when the window started.
+//! every process on the system, kernel threads included, then a pinned /proc/PID directory
+//! descriptor and the cgroup, status and stat files of those in app.slice and background.slice,
+//! two reads a file. Each of the two scan tables takes 192 KiB: 4096 processes of 40 bytes, and
+//! beside each its size when the window started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with
-//! the wait around it. A scan reads the cgroup files of some 560 processes, and the status and
-//! stat files of those in the two slices, 104 of which qualify, in 1.2 ms of CPU. One thread
-//! faults memory in at 4.4 GB/s in small pages, and at 14 GB/s in huge pages once memory is
-//! compacted.
+//! the wait around it. One thread faults memory in at 4.4 GB/s in small pages, and at 14 GB/s in
+//! huge pages once memory is compacted. On the same machine, at 0388eaf, a commit of the branch
+//! of #11 that `git fetch origin pull/11/head` brings, a scan of some 570 processes, about 130 of
+//! which qualify, takes 1.5 ms of CPU, where it took 1.35 ms at b80212c, before the pinned
+//! directory: the median of nine runs of 400 scans, on one performance core.
 //!
 //! On those 31 GiB the threshold is 4.6 GiB. Looking one interval ahead, poomd scans from the
 //! first check that finds memory near low by the next, and pauses at the first that finds it
@@ -53,6 +55,8 @@ const Desktop = @import("desktop.zig").Desktop;
 const log = @import("log.zig");
 const notifications = @import("dbus/notifications.zig");
 const process = @import("linux/process.zig");
+const process_scan = @import("linux/process_scan.zig");
+const procfs = @import("linux/procfs.zig");
 const state_file = @import("state_file.zig");
 
 /// No segfault handler, and so none of the 256 KiB signal stack it runs on: poomd locks all of
@@ -65,6 +69,7 @@ pub const std_options: std.Options = .{
 
 pub fn main() noreturn {
     const config = config_read();
+    state_paths_init();
     desktop_open(config.cgroup_required);
     memory_lock();
     daemon.init(&desktop, &config);
@@ -86,14 +91,19 @@ pub fn main() noreturn {
         process.children_reap(children_reaped_max);
         switch (desktop.wait_until(tick_ms + config.interval_ms)) {
             .connected => {},
-            .disconnected => exit(.disconnected, "lost the session bus", .{}),
+            .disconnected => {
+                desktop.deinit();
+                exit(.disconnected, "lost the session bus", .{});
+            },
         }
     }
 }
 
+const pauses_max = 16;
+
 const Daemon = DaemonType(Desktop, Desktop.effects, .{
     .processes_max = 4096,
-    .pauses_max = 16,
+    .pauses_max = pauses_max,
     .spared_max = 64,
 });
 
@@ -136,21 +146,35 @@ comptime {
         @compileError("poomd.service must say: " ++ restart_prevent_line);
     }
     assert(Daemon.records_max <= state_file.records_max);
+    assert(notifications.pending_max >= 2 * pauses_max);
+    // Static buffers stay well below LimitMEMLOCK=8M, leaving room for code, libc and libsystemd:
+    // main's, and those of the files that keep their own, which
+    // `grep -n '^var ' src/*.zig src/*/*.zig` lists, up to each file's first test.
+    const static_bytes = @sizeOf(Desktop) + @sizeOf(Daemon) + @sizeOf(@TypeOf(records)) +
+        @sizeOf(@TypeOf(state_path_buffer)) + @sizeOf(@TypeOf(state_path_new_buffer)) +
+        @sizeOf(@TypeOf(state_path_unreadable_buffer)) + procfs.buffers_bytes +
+        process_scan.buffers_bytes + state_file.buffers_bytes;
+    assert(static_bytes <= 1024 * 1024);
     // Startup waits at most five minutes for the notification server, timeouts included.
-    const attempt_ms_max = server_attempt_interval_ms + call_timeout_us / std.time.us_per_ms;
-    assert(server_attempts_max * attempt_ms_max <= 5 * 60 * std.time.ms_per_s);
+    const wait_ms_max = (server_attempts_max - 1) * server_attempt_interval_ms +
+        server_attempts_max * (call_timeout_us / std.time.us_per_ms);
+    assert(wait_ms_max <= 5 * 60 * std.time.ms_per_s);
 }
 
 var desktop: Desktop = undefined;
 var daemon: Daemon = undefined;
 var records: [Daemon.records_max]state_file.Record = undefined;
-/// The state file's paths, XDG_RUNTIME_DIR's "/poomd.state" and the same with ".new", which the
-/// file is written to first. The kernel opens no path longer than PATH_MAX, its terminating zero
-/// included, so the longer of the two is held to it.
-var state_path_buffer: [linux.PATH_MAX - ".new".len]u8 = undefined;
+/// The state file's paths: XDG_RUNTIME_DIR's "/poomd.state"; the same with ".new", which the file
+/// is written to first; and with ".unreadable", where a file poomd cannot read is moved. The
+/// kernel opens no path longer than PATH_MAX, its terminating zero included, so the longest of
+/// them is held to it.
+var state_path_buffer: [linux.PATH_MAX - state_suffix_length_max]u8 = undefined;
 var state_path_new_buffer: [linux.PATH_MAX]u8 = undefined;
+var state_path_unreadable_buffer: [linux.PATH_MAX]u8 = undefined;
 var state_path: [:0]const u8 = undefined;
 var state_path_new: [:0]const u8 = undefined;
+var state_path_unreadable: [:0]const u8 = undefined;
+const state_suffix_length_max: u32 = @max(".new".len, ".unreadable".len);
 
 /// Reads the settings, or refuses to run with a wrong one: a guard misconfigured is worse than
 /// none, since it looks like protection.
@@ -174,39 +198,68 @@ fn config_read() Config {
     };
 }
 
-/// Connects to the notification server, waiting for it while the session starts, and to the
-/// runtime directory where the state file lives.
-fn desktop_open(cgroup_required: []const u8) void {
-    const client = notifications.Client.open(call_timeout_us) orelse
-        exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
-    for (0..server_attempts_max) |attempt| {
-        if (client.server_check()) break;
-        log.info("no notification server yet (attempt {d} of {d})", .{
-            attempt + 1, server_attempts_max,
-        });
-        clock.sleep_ms(server_attempt_interval_ms);
-    } else {
-        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
-    }
-
-    desktop.init(client, cgroup_required);
-    if (!desktop.subscribe()) {
-        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
-    }
-
-    const runtime_directory = std.mem.span(std.c.getenv("XDG_RUNTIME_DIR") orelse
+/// Validates XDG_RUNTIME_DIR and formats the state file's paths before connecting to the bus, so
+/// a bad path fails at once rather than after waiting for the notification server.
+fn state_paths_init() void {
+    const runtime_directory_raw = std.mem.span(std.c.getenv("XDG_RUNTIME_DIR") orelse
         exit(.desktop_missing, "XDG_RUNTIME_DIR is not set", .{}));
-    if (!std.mem.startsWith(u8, runtime_directory, "/")) {
-        exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{runtime_directory});
+    if (!std.mem.startsWith(u8, runtime_directory_raw, "/")) {
+        exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{
+            runtime_directory_raw,
+        });
     }
+    const runtime_directory = std.mem.trimEnd(u8, runtime_directory_raw, "/");
     state_path = std.mem.printSentinel(&state_path_buffer, "{s}/poomd.state", .{
         runtime_directory,
     }, 0) catch exit(.config_invalid, "XDG_RUNTIME_DIR is too long", .{});
     state_path_new = std.mem.printSentinel(&state_path_new_buffer, "{s}.new", .{
         state_path,
     }, 0) catch unreachable;
+    const unreadable_buffer = &state_path_unreadable_buffer;
+    state_path_unreadable = std.mem.printSentinel(unreadable_buffer, "{s}.unreadable", .{
+        state_path,
+    }, 0) catch unreachable;
     assert(state_path[0] == '/');
     assert(state_path_new.len == state_path.len + ".new".len);
+    assert(state_path_unreadable.len == state_path.len + ".unreadable".len);
+}
+
+/// Connects to the notification server, waiting for it while the session starts.
+fn desktop_open(cgroup_required: []const u8) void {
+    const client = notifications.Client.open(call_timeout_us) orelse
+        exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
+    desktop.init(client, cgroup_required);
+    // Subscribed before the bus is asked who has the name, which the pass over received messages
+    // below ends with: every later change then comes as a signal, after the bus's answer.
+    if (!desktop.subscribe()) {
+        desktop.deinit();
+        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
+    }
+    for (0..server_attempts_max) |attempt| {
+        if (desktop.client.server_check()) break;
+        log.info("no notification server yet (attempt {d} of {d})", .{
+            attempt + 1, server_attempts_max,
+        });
+        if (attempt + 1 < server_attempts_max) {
+            const slept = clock.sleep_ms(server_attempt_interval_ms);
+            if (!slept) log.info("could not wait out the interval between attempts", .{});
+        }
+    } else {
+        desktop.deinit();
+        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
+    }
+    // The signals that came while poomd waited for the server, changes of owner among them,
+    // become events now, as many as the event queue holds, which the first tick applies before
+    // it asks anything. Read after it, a change older than the server's reply would count its
+    // questions as sent to a server that left, and have them asked twice. The pass ends by asking
+    // the bus who has the name: its answer comes before any reply to the first tick's questions.
+    switch (desktop.received_process()) {
+        .connected => {},
+        .disconnected => {
+            desktop.deinit();
+            exit(.disconnected, "lost the session bus", .{});
+        },
+    }
 }
 
 /// Locks poomd's memory, now and as it grows, or refuses to run: unlocked, poomd could be
@@ -220,13 +273,15 @@ fn memory_lock() void {
         "It could not lock its memory, so it could be swapped out exactly when memory runs " ++
             "out. See journalctl --user --unit poomd.",
     );
+    desktop.deinit();
     exit(.memory_unlocked, "could not lock its memory ({s}); refusing to run", .{
         @tagName(result),
     });
 }
 
 fn state_restore() void {
-    const count = state_file.load(state_path, &records);
+    const paths = state_file.Paths{ .path = state_path, .path_unreadable = state_path_unreadable };
+    const count = state_file.load(paths, &records);
     assert(count <= records.len);
     daemon.restore(records[0..count]);
     assert(daemon.pauses.count + daemon.spared.count <= count); // Restored only what was there.

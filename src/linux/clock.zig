@@ -13,19 +13,32 @@ pub fn monotonic_ms() u64 {
         @divFloor(@as(u64, @intCast(now.nsec)), std.time.ns_per_ms);
 }
 
-pub fn sleep_ms(duration_ms: u64) void {
+const sleep_interrupts_max = 64;
+
+/// Sleeps for `duration_ms`, through the signals that interrupt it. Returns false when the sleep
+/// was cut short: the kernel refused it, or interrupted it more than `sleep_interrupts_max`
+/// times. What the kernel answers is input, for the caller to log.
+pub fn sleep_ms(duration_ms: u64) bool {
     assert(duration_ms > 0);
     assert(duration_ms <= 60 * std.time.ms_per_s);
-    const duration = linux.timespec{
+    var request = linux.timespec{
         .sec = @intCast(@divFloor(duration_ms, std.time.ms_per_s)),
         .nsec = @intCast((duration_ms % std.time.ms_per_s) * std.time.ns_per_ms),
     };
-    _ = linux.nanosleep(&duration, null);
+    var remaining: linux.timespec = undefined;
+    for (0..sleep_interrupts_max) |_| {
+        switch (linux.errno(linux.nanosleep(&request, &remaining))) {
+            .SUCCESS => return true,
+            .INTR => request = remaining,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 test "monotonic_ms: never goes back, and a sleep moves it forward" {
     const before_ms = monotonic_ms();
-    sleep_ms(2);
+    try std.testing.expect(sleep_ms(2));
     const after_ms = monotonic_ms();
     try std.testing.expect(after_ms >= before_ms + 2);
 }

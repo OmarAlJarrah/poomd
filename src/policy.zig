@@ -81,6 +81,7 @@ pub fn available_project(options: struct {
 }) u64 {
     assert(options.interval_ms > 0);
     const available_bytes = options.available_bytes;
+    if (available_bytes == 0) return 0;
     if (options.available_bytes_last <= available_bytes) return available_bytes;
     if (options.elapsed_ms == 0) return available_bytes; // No time between them: no rate.
 
@@ -102,18 +103,23 @@ pub fn memory_assess(options: struct {
     fall_bytes_min: u64,
 }) Assessment {
     const memory = options.memory;
+    assert(memory.ram_bytes_total > 0);
     assert(memory.ram_bytes_available <= memory.ram_bytes_total);
     assert(options.available_bytes_next <= memory.ram_bytes_available);
+    assert(options.available_percent_low > 0);
     assert(options.available_percent_low < 100);
 
-    // The next check's is the lower: it is now's when memory does not fall.
-    const available_scaled = options.available_bytes_next * 100;
-    const threshold_scaled = memory.ram_bytes_total * options.available_percent_low;
-    const free_bytes = memory.ram_bytes_available + memory.swap_bytes_free;
-    const free_bytes_fallen = if (options.free_bytes_peak) |peak|
-        peak >= free_bytes + options.fall_bytes_min
-    else
-        false;
+    // Wide, since the numbers are the kernel's: up to 198 times total RAM. The next check's
+    // available RAM is the lower: it equals now's when memory does not fall.
+    const available_scaled = @as(u128, options.available_bytes_next) * 100;
+    const threshold_scaled = @as(u128, memory.ram_bytes_total) * options.available_percent_low;
+    const free_bytes = memory.free_bytes();
+    var free_bytes_fallen = false;
+    if (options.free_bytes_peak) |peak| {
+        // The peak is the most seen before this check: memory may have risen above it since,
+        // which is no fall.
+        if (peak >= free_bytes) free_bytes_fallen = peak - free_bytes >= options.fall_bytes_min;
+    }
     const assessment = Assessment{
         .low = available_scaled < threshold_scaled,
         .near = available_scaled < threshold_scaled * 2,
@@ -140,8 +146,9 @@ pub fn sizes_carry(options: struct {
 
     var previous_index: usize = 0;
     for (options.current, options.sizes_bytes_start) |*entry, *size_bytes_start| {
-        while (previous_index < options.previous.len) : (previous_index += 1) {
-            if (options.previous[previous_index].identity.pid >= entry.identity.pid) break;
+        for (options.previous[previous_index..]) |*candidate| {
+            if (candidate.identity.pid >= entry.identity.pid) break;
+            previous_index += 1;
         }
         size_bytes_start.* = entry.size_bytes;
         if (previous_index == options.previous.len) continue;
@@ -326,11 +333,12 @@ test "growers_find: matches a brute-force search on random tables" {
             entry.* = process_test(@intCast(pid), 1, size_bytes);
         }
         const spared = [_]Identity{.{ .pid = random.intRangeAtMost(i32, 1, 64), .start_ticks = 1 }};
+        const paused = [_]Identity{.{ .pid = random.intRangeAtMost(i32, 1, 64), .start_ticks = 1 }};
         const search = GrowerSearch{
             .processes = &processes,
             .sizes_bytes_start = &sizes_bytes_start,
             .spared = &spared,
-            .paused = &.{},
+            .paused = &paused,
             .growth_bytes_min = 32 * mib,
         };
         var growers: [8]u32 = undefined;
@@ -351,15 +359,20 @@ fn growths_brute_force(search: GrowerSearch, growths: []u64) usize {
     var count: usize = 0;
     for (search.processes, search.sizes_bytes_start) |*entry, size_bytes_start| {
         if (identities_contain(search.spared, entry.identity)) continue;
-        if (entry.size_bytes < size_bytes_start + search.growth_bytes_min) continue;
-        growths[count] = entry.size_bytes - size_bytes_start;
+        if (identities_contain(search.paused, entry.identity)) continue;
+        const growth_bytes = entry.size_bytes -| size_bytes_start;
+        if (growth_bytes < search.growth_bytes_min) continue;
+        growths[count] = growth_bytes;
         count += 1;
     }
     std.mem.sort(u64, growths[0..count], {}, std.sort.desc(u64));
     if (count == 0) return 0;
     const growth_bytes_min = growths[0] / growers_alike_divisor;
     var alike_count: usize = 0;
-    while (alike_count < count and growths[alike_count] >= growth_bytes_min) alike_count += 1;
+    for (growths[0..count]) |growth_bytes| {
+        if (growth_bytes < growth_bytes_min) break;
+        alike_count += 1;
+    }
     return alike_count;
 }
 
@@ -424,10 +437,11 @@ test available_project {
     try testing.expectEqual(5 * gib, project_test(6 * gib, 7 * gib, 500));
     try testing.expectEqual(5 * gib + 512 * mib, project_test(6 * gib, 7 * gib, 1000));
 
-    // Negative space: memory that rose, or stayed, stays as it is; a fall faster than what is
-    // left ends at none; two checks in the same millisecond have no rate.
+    // Negative space: memory that rose, stayed, or already hit zero stays as it is; a fall
+    // faster than what is left ends at none; two checks in the same millisecond have no rate.
     try testing.expectEqual(6 * gib, project_test(6 * gib, 5 * gib, 500));
     try testing.expectEqual(6 * gib, project_test(6 * gib, 6 * gib, 500));
+    try testing.expectEqual(0, project_test(0, 100 * mib, 500));
     try testing.expectEqual(0, project_test(6 * gib, 20 * gib, 500));
     try testing.expectEqual(6 * gib, project_test(6 * gib, 7 * gib, 0));
 }
@@ -482,6 +496,24 @@ test memory_assess {
     // 20 GiB is far from low, but not when the next check would find 9 GiB.
     try testing.expect(assess_test(plenty, 9 * gib, null).near);
     try testing.expect(!assess_test(plenty, 9 * gib, null).low);
+
+    // Kernel-sized numbers at the top of u64 neither overflow nor misread a non-fall as a fall.
+    const huge = procfs.Memory{
+        .ram_bytes_total = std.math.maxInt(u64),
+        .ram_bytes_available = std.math.maxInt(u64),
+        .swap_bytes_free = std.math.maxInt(u64),
+    };
+    const huge_calm = assess_test(huge, std.math.maxInt(u64), std.math.maxInt(u64));
+    try testing.expect(!huge_calm.low);
+    try testing.expect(!huge_calm.near);
+    try testing.expect(!huge_calm.falling);
+    const huge_low = procfs.Memory{
+        .ram_bytes_total = std.math.maxInt(u64),
+        .ram_bytes_available = 0,
+        .swap_bytes_free = std.math.maxInt(u64) - 64 * mib,
+    };
+    try testing.expect(assess_test(huge_low, 0, std.math.maxInt(u64)).falling);
+    try testing.expect(!assess_test(huge_low, 0, std.math.maxInt(u64) - 1).falling);
 }
 
 fn assess_test(memory: procfs.Memory, available_bytes_next: u64, free_bytes_peak: ?u64) Assessment {

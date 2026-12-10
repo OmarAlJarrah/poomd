@@ -135,6 +135,8 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
             };
         }
     }
+    assert(config.interval_ms >= 100);
+    assert(config.available_percent_low < 100);
     if (!options.test_switches) {
         inline for (.{ "POOMD_ONLY_CGROUP", "POOMD_TEST_ANSWER" }) |variable| {
             if (environment.get(variable)) |text| {
@@ -157,17 +159,44 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
         config.answer_automatic = answer_automatic_parse(text) orelse
             return invalid_result("POOMD_TEST_ANSWER", text, .not_kill_or_resume);
     }
-    assert(config.interval_ms >= 100);
-    assert(config.available_percent_low < 100);
     return .{ .valid = config };
+}
+
+/// Whether every character after the sign is a digit or an underscore, as parseInt requires.
+fn number_parse_digits(text: []const u8) bool {
+    assert(text.len > 0);
+    const digits = switch (text[0]) {
+        '-', '+' => text[1..],
+        else => text,
+    };
+    for (digits) |character| {
+        if (character == '_') continue;
+        if (!std.ascii.isDigit(character)) return false;
+    }
+    return true;
 }
 
 fn number_parse(
     comptime setting: Setting,
     text: []const u8,
 ) union(enum) { valid: u32, invalid: Invalid } {
-    const value = std.fmt.parseInt(u32, text, 10) catch
-        return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
+    // parseInt's grammar, which settings have always had: decimal digits, a sign before them and
+    // underscores between them. A number too large for a u32 overflows, and so does every
+    // negative one but -0, which the range then judges as 0.
+    const value = std.fmt.parseInt(u32, text, 10) catch |parse_error| switch (parse_error) {
+        error.InvalidCharacter => {
+            return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
+        },
+        error.Overflow => {
+            assert(text.len > 0);
+            // parseInt stops at the digit that overflows, before it reads what follows.
+            if (!number_parse_digits(text)) {
+                return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
+            }
+            const reason: Invalid.Reason = if (text[0] == '-') .below_minimum else .above_maximum;
+            return .{ .invalid = invalid_of(setting.variable, text, reason) };
+        },
+    };
     if (value < setting.value_min) {
         return .{ .invalid = invalid_of(setting.variable, text, .below_minimum) };
     }
@@ -232,15 +261,35 @@ test "parse: valid values are taken" {
     try std.testing.expectEqual(.@"resume", result.valid.answer_automatic.?);
 }
 
+test "parse: a sign and underscores are taken, as parseInt takes them" {
+    // Settings that ran before the parser checked overflow must run after it.
+    const result = parse(EnvironmentTest{ .variables = &.{
+        .{ .name = "POOMD_LOW_PERCENT", .value = "+15" },
+        .{ .name = "POOMD_INTERVAL_MS", .value = "1_000" },
+    } }, .{ .test_switches = false });
+    try std.testing.expectEqual(15, result.valid.available_percent_low);
+    try std.testing.expectEqual(1000, result.valid.interval_ms);
+}
+
 test "parse: invalid values are refused, with the reason" {
     // Each case sets one variable, at and past the edges of its range.
     const cases = [_]struct { name: []const u8, value: []const u8, reason: Invalid.Reason }{
         .{ .name = "POOMD_LOW_PERCENT", .value = "0", .reason = .below_minimum },
         .{ .name = "POOMD_LOW_PERCENT", .value = "100", .reason = .above_maximum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "99999999999", .reason = .above_maximum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "-15", .reason = .below_minimum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "-0", .reason = .below_minimum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "_15", .reason = .not_a_number },
         .{ .name = "POOMD_LOW_PERCENT", .value = "15%", .reason = .not_a_number },
+        // parseInt overflows before it reaches the character that makes these no number.
+        .{ .name = "POOMD_LOW_PERCENT", .value = "-15%", .reason = .not_a_number },
+        .{ .name = "POOMD_INTERVAL_MS", .value = "99999999999ms", .reason = .not_a_number },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "+99999999999", .reason = .above_maximum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "-1_5", .reason = .below_minimum },
         .{ .name = "POOMD_LOW_PERCENT", .value = "", .reason = .not_a_number },
         .{ .name = "POOMD_INTERVAL_MS", .value = "99", .reason = .below_minimum },
         .{ .name = "POOMD_INTERVAL_MS", .value = "10001", .reason = .above_maximum },
+        .{ .name = "POOMD_INTERVAL_MS", .value = "99999999999", .reason = .above_maximum },
         .{ .name = "POOMD_ONLY_CGROUP", .value = "", .reason = .empty },
         .{ .name = "POOMD_TEST_ANSWER", .value = "kill", .reason = .needs_only_cgroup },
     };

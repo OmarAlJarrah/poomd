@@ -26,7 +26,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     assert(plan.step_mib <= plan.total_mib);
     if (!grow(plan)) return @backingInt(Exit.memory_refused);
     std.debug.print("integration-grower: holding {d} MiB\n", .{plan.total_mib});
-    for (0..hold_ms / interval_ms_max) |_| clock.sleep_ms(interval_ms_max);
+    for (0..hold_ms / interval_ms_max) |_| {
+        if (!clock.sleep_ms(interval_ms_max)) main_woke_early();
+    }
     return @backingInt(Exit.grown);
 }
 
@@ -114,7 +116,7 @@ fn grow(plan: Plan) bool {
         taken_mib += step_mib;
         std.debug.print("integration-grower: {d} MiB\n", .{taken_mib});
         if (taken_mib == plan.total_mib) break;
-        clock.sleep_ms(plan.interval_ms);
+        if (!clock.sleep_ms(plan.interval_ms)) main_woke_early();
     } else unreachable; // A step takes 1 MiB at least, so total_mib_max steps take any plan.
     assert(taken_mib == plan.total_mib);
     return true;
@@ -136,7 +138,7 @@ fn memory_take(size_mib: u32) bool {
         0,
     );
     if (linux.errno(mapped) != .SUCCESS) return false;
-    const memory: [*]u8 = @ptrFromInt(mapped);
+    const memory: [*]volatile u8 = @ptrFromInt(mapped);
     // Not zero, which the kernel could leave unbacked.
     for (0..size_bytes / touch_stride_bytes) |page| memory[page * touch_stride_bytes] = 1;
     return true;
@@ -189,6 +191,10 @@ fn limit_set(text: []const u8) bool {
         if (!std.ascii.isDigit(character)) return false;
     }
     return true;
+}
+
+fn main_woke_early() void {
+    std.debug.print("integration-grower: the kernel cut a sleep short\n", .{});
 }
 
 test plan_parse {

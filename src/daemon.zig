@@ -13,6 +13,7 @@ const Answer = @import("question.zig").Answer;
 const size_gib = @import("question.zig").size_gib;
 const Config = @import("config.zig").Config;
 const Event = @import("event.zig").Event;
+const NotifyReply = @import("event.zig").NotifyReply;
 const log = @import("log.zig");
 const policy = @import("policy.zig");
 const process = @import("linux/process.zig");
@@ -175,32 +176,7 @@ pub fn DaemonType(
 
         fn event_apply(daemon: *Daemon, event: *const Event, now_ms: u64) void {
             switch (event.*) {
-                .notify_reply => |reply| {
-                    assert(reply.request > 0);
-                    const index = daemon.pause_find_request(reply.request) orelse {
-                        // Answered, or gone, while the question was on its way.
-                        const notification_id = reply.notification_id orelse return;
-                        effects.question_close(daemon.context, notification_id);
-                        return;
-                    };
-                    const pause = daemon.pauses.get(index);
-                    assert(pause.request == reply.request);
-                    pause.request = 0;
-                    if (reply.notification_id) |notification_id| {
-                        pause.notification_id = notification_id;
-                        // Recorded, so that a restart closes the notification it can no longer
-                        // act on.
-                        daemon.state_dirty = true;
-                        log.info("asked about {s} (PID {d}) in notification {d}", .{
-                            pause.process.name_slice(), pause.process.identity.pid, notification_id,
-                        });
-                    } else {
-                        pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
-                        log.info("the notification server refused the question about {s}", .{
-                            pause.process.name_slice(),
-                        });
-                    }
-                },
+                .notify_reply => |reply| daemon.notify_reply(&reply, now_ms),
                 .action => |action| {
                     const index = daemon.pause_find_notification(action.notification_id) orelse
                         return;
@@ -215,14 +191,86 @@ pub fn DaemonType(
                     pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
-                .server_change => {
-                    for (daemon.pauses.slice_mutable()) |*pause| {
-                        pause.notification_id = 0;
-                        pause.request = 0;
-                        pause.ask_due_ms = now_ms;
-                    }
+                .server_change => |change| daemon.server_change(change.owner_left, now_ms),
+            }
+        }
+
+        fn notify_reply(daemon: *Daemon, reply: *const NotifyReply, now_ms: u64) void {
+            assert(reply.request > 0);
+            const index_found = daemon.pause_find_request(reply.request);
+            if (index_found) |index| {
+                const pause = daemon.pauses.get(index);
+                assert(pause.request == reply.request);
+                assert(pause.notification_id == 0); // A reply sets both together.
+                pause.request = 0;
+            }
+            const notification_id = reply.notification_id orelse {
+                const pause = daemon.pauses.get(index_found orelse return);
+                pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                // An error from another sender than the server is the bus's, for no server.
+                if (reply.from_owner) {
+                    log.info("the notification server refused the question about {s}", .{
+                        pause.process.name_slice(),
+                    });
+                } else {
+                    log.info("no notification server answered the question about {s}", .{
+                        pause.process.name_slice(),
+                    });
+                }
+                return;
+            };
+            assert(notification_id > 0);
+            if (!reply.from_owner) {
+                // Shown by a server that has left the name, whose change came first and asked
+                // again, or sent by another client first with the call's serial, which a bus that
+                // delivers replies nobody asked for lets it do. No button of it answers, and a
+                // close sent to the name would reach another server's notification: the client
+                // closes it at its sender.
+                const pause = daemon.pauses.get(index_found orelse return);
+                pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                log.info("an answer about {s} came from a client without the server's name", .{
+                    pause.process.name_slice(),
+                });
+                return;
+            }
+            const index = index_found orelse {
+                // Answered, or gone, while the question was on its way; or sent as the name
+                // changed hands, so that it reached the server asked again since.
+                effects.question_close(daemon.context, notification_id);
+                return;
+            };
+            const pause = daemon.pauses.get(index);
+            pause.notification_id = notification_id;
+            // Recorded, so that a restart closes the notification it can no longer act on.
+            daemon.state_dirty = true;
+            log.info("asked about {s} (PID {d}) in notification {d}", .{
+                pause.process.name_slice(), pause.process.identity.pid, notification_id,
+            });
+        }
+
+        /// The notification server started, stopped or was replaced, so no notification of
+        /// poomd's is on screen: each pause is asked about again at once.
+        ///
+        /// A question on its way went to the server that had the name when it was sent. When no
+        /// server had it, the bus holds the call, starts a server through D-Bus activation and
+        /// delivers the call to it: the question stays on its way, or it would show twice. When
+        /// a server left the name, the question went to that server, which may never answer
+        /// once replaced, and it is asked again: a reply from a server without the name is
+        /// ignored. One sent after the change and before poomd read it reached the server that
+        /// has the name, and the reply to it is closed, as one that no pause waits for.
+        fn server_change(daemon: *Daemon, owner_left: bool, now_ms: u64) void {
+            // A notification already shown is not closed: a close sent to the name reaches the
+            // new server. If the old server stays on the bus, its question stays on screen with
+            // buttons that do nothing, which issue #24 tracks.
+            for (daemon.pauses.slice_mutable()) |*pause| {
+                // A reply sets the notification and ends the request together.
+                if (pause.request != 0) assert(pause.notification_id == 0);
+                if (pause.notification_id != 0) {
+                    pause.notification_id = 0;
                     daemon.state_dirty = true;
-                },
+                }
+                if (owner_left) pause.request = 0;
+                pause.ask_due_ms = now_ms;
             }
         }
 
@@ -233,7 +281,7 @@ pub fn DaemonType(
                 log.info("could not read /proc/meminfo", .{});
                 return;
             };
-            const free_bytes = memory.ram_bytes_available + memory.swap_bytes_free;
+            const free_bytes = memory.free_bytes();
             const assessment = policy.memory_assess(.{
                 .memory = memory,
                 .available_bytes_next = daemon.available_project(memory, now_ms),
@@ -380,7 +428,8 @@ pub fn DaemonType(
         /// place.
         fn pauses_tend(daemon: *Daemon, now_ms: u64) void {
             var index = daemon.pauses.count;
-            while (index > 0) {
+            for (0..limits.pauses_max) |_| {
+                if (index == 0) break;
                 index -= 1;
                 // Ending a pause takes only this entry, or moves a later one into its place.
                 assert(index < daemon.pauses.count);
@@ -522,13 +571,24 @@ pub fn DaemonType(
             // which never admits poomd itself.
             if (!effects.process_admitted(daemon.context, subject.identity)) return;
             if (daemon.pause_find_identity(subject.identity) != null) return; // Listed twice.
-            // The notification belonged to the previous run, which can no longer act on it.
+            // The notification belonged to the previous run, which can no longer act on it. The
+            // file does not record which server issued the ID: a server that restarted while
+            // poomd was down numbers its notifications afresh, so the ID may name another
+            // application's, which this closes. Only a process still admitted, which poomd acts
+            // on again, takes that risk: the question about one that exited stays on screen, if
+            // its server still runs, until dismissed. Issue #25 tracks recording the server.
             if (notification_id != 0) effects.question_close(daemon.context, notification_id);
+            if (policy.identities_contain(daemon.spared.slice(), subject.identity)) return;
             switch (effects.process_state(daemon.context, subject.identity)) {
                 .gone => {},
                 .running => daemon.spare(subject.identity),
                 .stopped => {
-                    if (daemon.pauses.full()) return;
+                    if (daemon.pauses.full()) {
+                        log.info("not restoring {s} (PID {d}): {d} processes are paused already", .{
+                            subject.name_slice(), subject.identity.pid, limits.pauses_max,
+                        });
+                        return;
+                    }
                     daemon.pauses.push(.{
                         .process = subject.*,
                         .notification_id = 0,

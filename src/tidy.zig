@@ -30,12 +30,20 @@ const debt_markers = [_][]const u8{ "TO" ++ "DO", "FIX" ++ "ME", "XX" ++ "X", "H
 /// Dynamic allocation, which poomd does not do at all: only this test allocates.
 const allocation_markers = [_][]const u8{
     "Alloc" ++ "ator",
+    ".allo" ++ "cator",
     "std." ++ "heap",
     "Array" ++ "List",
     "Hash" ++ "Map",
     "alloc" ++ "Print",
     "." ++ "alloc(",
     "mal" ++ "loc(",
+    "cal" ++ "loc(",
+    "real" ++ "loc(",
+    "aligned_al" ++ "loc(",
+    "posix_mema" ++ "lign(",
+    "str" ++ "dup(",
+    "strn" ++ "dup(",
+    "as" ++ "printf(",
 };
 
 const assertion_marker = "assert" ++ "(";
@@ -221,7 +229,7 @@ const LineNames = struct {
             if (names.index >= line.len) return null;
             const start = names.index;
             const character = line[start];
-            if (character == '"' or character == '\'') {
+            if (literal_opens(character)) {
                 names.index = literal_end(line, start);
                 continue;
             }
@@ -230,7 +238,10 @@ const LineNames = struct {
                 return null;
             }
             var end = start;
-            while (end < line.len and name_character(line[end])) end += 1;
+            for (line[start..]) |byte| {
+                if (!name_character(byte)) break;
+                end += 1;
+            }
             names.index = @max(end, start + 1);
             assert(names.index > start);
             // A run that starts with a digit is a number, as 0x1F or 1_000.
@@ -299,10 +310,13 @@ const Functions = struct {
             }
             if (function_ends_on_its_line(trimmed)) return;
             if (functions.count == functions_open_max) return error.FunctionsTooDeep;
+            // A TitleCase name returns a type; a line whose name tidy cannot read returns none.
+            var returns_type = false;
+            if (name.len > 0) returns_type = std.ascii.isUpper(name[0]);
             functions.open[functions.count] = .{
                 .line_number = line_number,
                 .indent = indent,
-                .returns_type = std.ascii.isUpper(name[0]),
+                .returns_type = returns_type,
             };
             functions.count += 1;
             return;
@@ -438,7 +452,7 @@ fn text_check(path: Path, text: []const u8, totals: *Totals) !void {
     } else return error.FileTooLong;
 
     if (functions.count > 0) {
-        path_report(path, functions.open[0].line_number, .function_end, totals);
+        path_report(path, functions.open[functions.count - 1].line_number, .function_end, totals);
     }
     assert(totals.problems >= problems_before);
 }
@@ -454,7 +468,7 @@ fn file_imported_check(
     assert(path.name.len > 0);
     if (std.mem.eql(u8, path.name, "main.zig")) return;
     if (std.mem.eql(u8, path.name, "tidy.zig")) return;
-    const import_line = try std.fmt.allocPrint(gpa, "    _ = @import(\"{s}\");\n", .{path.name});
+    const import_line = try std.fmt.allocPrint(gpa, "\n    _ = @import(\"{s}\");\n", .{path.name});
     defer gpa.free(import_line);
     if (std.mem.indexOf(u8, main_text, import_line) == null) {
         path_report(path, 0, .file_imported, totals);
@@ -535,8 +549,28 @@ fn line_check(
 
 fn assertions_count(line: []const u8) u32 {
     const trimmed = std.mem.trimStart(u8, line, " ");
-    if (std.mem.startsWith(u8, trimmed, "//")) return 0;
-    const count: u32 = @intCast(std.mem.count(u8, line, assertion_marker));
+    if (std.mem.startsWith(u8, trimmed, "\\\\")) return 0;
+    const code_end = comment_index(trimmed) orelse trimmed.len;
+    const code = trimmed[0..code_end];
+    var count: u32 = 0;
+    var index: usize = 0;
+    for (0..code.len + 1) |_| {
+        if (index >= code.len) break;
+        const character = code[index];
+        if (literal_opens(character)) {
+            index = literal_end(code, index);
+            continue;
+        }
+        if (std.mem.startsWith(u8, code[index..], assertion_marker)) {
+            // The name itself, not the end of a longer one such as my_assert(.
+            var boundary = true;
+            if (index > 0) boundary = !LineNames.name_character(code[index - 1]);
+            if (boundary) count += 1;
+            index += assertion_marker.len;
+            continue;
+        }
+        index += 1;
+    } else unreachable;
     assert(count <= line.len);
     return count;
 }
@@ -577,8 +611,10 @@ fn function_closes(trimmed: []const u8) bool {
 
 fn function_ends_on_its_line(trimmed: []const u8) bool {
     assert(trimmed.len > 0);
-    if (!std.mem.endsWith(u8, trimmed, "}")) return false;
-    return std.mem.indexOfScalar(u8, trimmed, '{') != null;
+    const code_end = comment_index(trimmed) orelse trimmed.len;
+    const code = std.mem.trimEnd(u8, trimmed[0..code_end], " ");
+    if (!std.mem.endsWith(u8, code, "}")) return false;
+    return std.mem.indexOfScalar(u8, code, '{') != null;
 }
 
 /// The name in a line that `function_starts`.
@@ -586,10 +622,13 @@ fn function_name(trimmed: []const u8) []const u8 {
     const start = (std.mem.indexOf(u8, trimmed, "fn ") orelse unreachable) + "fn ".len;
     assert(start <= trimmed.len);
     var end = start;
-    while (end < trimmed.len) : (end += 1) {
-        const character = trimmed[end];
-        if (character == '_') continue;
+    for (trimmed[start..]) |character| {
+        if (character == '_') {
+            end += 1;
+            continue;
+        }
         if (!std.ascii.isAlphanumeric(character)) break;
+        end += 1;
     }
     assert(end <= trimmed.len);
     return trimmed[start..end];
@@ -599,7 +638,11 @@ fn function_name(trimmed: []const u8) []const u8 {
 /// in TitleCase ending in "Type", as in Zig's own style: `DaemonType`.
 fn function_name_valid(name: []const u8) bool {
     if (name.len == 0) return false;
-    if (std.ascii.isUpper(name[0])) return std.mem.endsWith(u8, name, "Type");
+    if (std.ascii.isUpper(name[0])) {
+        if (name.len <= "Type".len) return false;
+        if (!std.mem.endsWith(u8, name, "Type")) return false;
+        return std.mem.indexOfScalar(u8, name, '_') == null;
+    }
     for (name) |character| {
         if (std.ascii.isUpper(character)) return false;
     }
@@ -633,7 +676,7 @@ fn comment_index(trimmed: []const u8) ?usize {
     for (0..trimmed.len + 1) |_| {
         if (index >= trimmed.len) return null;
         const character = trimmed[index];
-        if (character == '"' or character == '\'') {
+        if (literal_opens(character)) {
             index = literal_end(trimmed, index);
         } else if (std.mem.startsWith(u8, trimmed[index..], "//")) {
             return index;
@@ -641,6 +684,14 @@ fn comment_index(trimmed: []const u8) ?usize {
             index += 1;
         }
     } else unreachable; // Each pass moves on by a character at least.
+}
+
+/// Whether `character` opens a string or character literal.
+fn literal_opens(character: u8) bool {
+    return switch (character) {
+        '"', '\'' => true,
+        else => false,
+    };
 }
 
 /// Where the string or character literal that opens at `start` ends: past its closing quote, or
@@ -716,9 +767,87 @@ test function_name_valid {
     try std.testing.expect(function_name_valid(function_name("fn TableType(T: type) type {")));
     try std.testing.expect(!function_name_valid(function_name("fn growerFind(x: X) u32 {")));
     try std.testing.expect(!function_name_valid(function_name("fn (x: X) u32 {")));
-    // TitleCase is for a function that returns a type, whose name says so.
+    // TitleCase is for a function that returns a type, whose name says so, with no underscores.
     try std.testing.expect(!function_name_valid(function_name("fn Table(T: type) type {")));
     try std.testing.expect(!function_name_valid(function_name("fn Grow() void {")));
+    try std.testing.expect(!function_name_valid(function_name("fn Type() type {")));
+    try std.testing.expect(!function_name_valid(function_name("fn Foo_barType() type {")));
+}
+
+test assertions_count {
+    // Only real assertions in code count: never comments, string literals or longer identifiers.
+    try std.testing.expectEqual(1, assertions_count("    assert(a);"));
+    try std.testing.expectEqual(1, assertions_count("    std.debug.assert(a);"));
+    try std.testing.expectEqual(2, assertions_count("    assert(a); assert(b);"));
+    try std.testing.expectEqual(0, assertions_count("    // assert(a);"));
+    try std.testing.expectEqual(0, assertions_count("    x = 1; // assert(a);"));
+    try std.testing.expectEqual(0, assertions_count("    const s = \"assert(a)\";"));
+    try std.testing.expectEqual(0, assertions_count("    \\\\assert(a)"));
+    try std.testing.expectEqual(0, assertions_count("    my_assert(a);"));
+}
+
+test function_ends_on_its_line {
+    // A trailing inline comment must not hide a one-line function's closing brace.
+    try std.testing.expect(function_ends_on_its_line("fn empty() void {}"));
+    try std.testing.expect(function_ends_on_its_line("fn empty() void {} // Nothing to do."));
+    try std.testing.expect(!function_ends_on_its_line("fn open() void { // Comment."));
+}
+
+test "text_check: empty function name does not crash, and nested unclosed reports inner line" {
+    // Runs text_check on an unnamed multiline function and a nested unclosed method, verifying
+    // no crash and that function_end points at the innermost unclosed function.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var found = Findings.empty;
+    var totals = Totals.init(arena.allocator());
+    totals.findings = &found;
+    const text =
+        \\fn () void {
+        \\    return;
+        \\}
+        \\fn OuterType() type {
+        \\    fn inner() void {
+        \\        return;
+        \\      }
+        \\}
+    ;
+    try text_check(.{ .directory = "", .name = "sample.zig" }, text, &totals);
+    try std.testing.expect(found.contains(.{ .line_number = 1, .rule = .function_name }));
+    try std.testing.expect(found.contains(.{ .line_number = 5, .rule = .function_end }));
+}
+
+test "file_imported_check: a commented-out import does not pass" {
+    // Anchoring the import search at a newline prevents a commented-out import line from passing.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var found = Findings.empty;
+    var totals = Totals.init(arena.allocator());
+    totals.findings = &found;
+    const commented = "test {\n    //     _ = @import(\"foo.zig\");\n}\n";
+    try file_imported_check(gpa, commented, .{ .directory = "src/", .name = "foo.zig" }, &totals);
+    try std.testing.expect(found.contains(.{ .line_number = 0, .rule = .file_imported }));
+}
+
+test "line_check: catches C and Zig dynamic allocation markers" {
+    // Verifies that C allocators and .allocator access draw the allocation finding outside tidy.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const cases = [_][]const u8{
+        "const a = std.testing." ++ "allocator;",
+        "const p = " ++ "cal" ++ "loc(1, 8);",
+        "const q = " ++ "real" ++ "loc(p, 16);",
+        "const s = " ++ "str" ++ "dup(x);",
+    };
+    for (cases) |line| {
+        var found = Findings.empty;
+        var totals = Totals.init(arena.allocator());
+        totals.findings = &found;
+        line_check(.{ .directory = "src/", .name = "sample.zig" }, 1, line, false, &totals);
+        try std.testing.expect(found.contains(.{ .line_number = 1, .rule = .allocation }));
+    }
 }
 
 test function_closes {

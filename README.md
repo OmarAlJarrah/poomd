@@ -85,7 +85,11 @@ memory recovers above the threshold. A process you resume is never paused again.
 A process is identified by its PID and start time, and signalled through a pidfd, so a PID the
 kernel has reused is never signalled. What is paused is recorded in
 `$XDG_RUNTIME_DIR/poomd.state`, so a restart of poomd asks again about the processes it left
-paused. Stopping poomd leaves them paused; starting it again asks about them.
+paused. Stopping poomd leaves them paused; starting it again asks about them. A state file that
+poomd cannot read is moved to `poomd.state.unreadable` beside it, replacing an earlier one, so
+that the processes it names can still be found: poomd does not ask about them, and they stay
+paused until you resume them (`kill -CONT PID`). When the move fails, the journal says so, and
+the next save replaces the file.
 
 ## It refuses to run when
 
