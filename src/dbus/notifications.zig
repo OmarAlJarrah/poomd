@@ -381,10 +381,16 @@ pub const Client = struct {
 
         const timeout_us = @as(u64, timeout_ms) * std.time.us_per_ms;
         if (sd_bus.sd_bus_wait(client.bus, timeout_us) < 0) return client.connection();
-        for (0..wait_messages_max) |_| {
+        return client.received_process(wait_messages_max);
+    }
+
+    /// Handles the messages already received, at most `messages_max`, without waiting for more.
+    pub fn received_process(client: *Client, messages_max: u32) Wait {
+        assert(messages_max > 0);
+        for (0..messages_max) |_| {
             const processed = sd_bus.sd_bus_process(client.bus, null);
             if (processed < 0) return .disconnected;
-            if (processed == 0) break;
+            if (processed == 0) return .connected;
         }
         return .connected;
     }

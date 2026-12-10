@@ -139,6 +139,16 @@ pub const Desktop = struct {
         );
     }
 
+    /// Handles the messages that came while poomd started, before its first tick. A message
+    /// records one event at most, so it handles as many as the event queue holds; any more wait
+    /// for the first wait.
+    pub fn received_process(desktop: *Desktop) notifications.Wait {
+        assert(desktop.events.count == 0);
+        const received = desktop.client.received_process(desktop.events.buffer.len);
+        assert(desktop.events.count <= desktop.events.buffer.len);
+        return received;
+    }
+
     /// Handles bus messages until `deadline_ms`; when messages keep coming, rests out the
     /// interval after `wait_wakes_max` of them, so that the pace stays poomd's own. A tick that
     /// overran the deadline still gets one pass over the messages that came meanwhile.

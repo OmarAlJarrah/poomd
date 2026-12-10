@@ -248,10 +248,10 @@ fn desktop_open(cgroup_required: []const u8) void {
         exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
     }
     // The signals that came while poomd waited for the server, changes of owner among them,
-    // become events now, which the first tick applies before it asks anything. Read after it,
-    // a change older than the server's reply would count its questions as sent to a server
-    // that left, and have them asked twice.
-    switch (desktop.wait_until(clock.monotonic_ms())) {
+    // become events now, as many as the event queue holds, which the first tick applies before
+    // it asks anything. Read after it, a change older than the server's reply would count its
+    // questions as sent to a server that left, and have them asked twice.
+    switch (desktop.received_process()) {
         .connected => {},
         .disconnected => {
             desktop.deinit();
