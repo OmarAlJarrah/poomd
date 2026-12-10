@@ -129,11 +129,13 @@ fn records_decode(options: struct {
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     var count: u32 = 0;
+    // Counted and logged once: a damaged file may hold thousands of malformed lines.
+    var malformed_count: u32 = 0;
     for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
         if (line.len == 0) continue;
         const record = line_decode(line) orelse {
-            log.info("ignoring a malformed line in {s}", .{options.path});
+            malformed_count += 1;
             continue;
         };
         if (count == records.len) {
@@ -143,7 +145,11 @@ fn records_decode(options: struct {
         records[count] = record;
         count += 1;
     } else unreachable; // splitScalar yields at most text.len + 1 items before null.
+    if (malformed_count > 0) {
+        log.info("ignoring {d} malformed lines in {s}", .{ malformed_count, options.path });
+    }
     assert(count <= records.len);
+    assert(count + malformed_count <= text.len);
     return count;
 }
 
