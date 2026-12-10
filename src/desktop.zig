@@ -82,6 +82,10 @@ pub const Desktop = struct {
     filter: process_scan.Filter,
     /// Every message a wait handles runs one callback at most, which records one event at most.
     events: BoundedArrayType(Event, wait_wakes_max * notifications.wait_messages_max),
+    /// The button presses refused since the last wait began, as sent by another client than the
+    /// server: counted, and logged once a wait, so that a client sending them cannot flood the
+    /// journal.
+    presses_refused_count: u32,
     cgroups: [policy.slices_admitted.len][]const u8,
     cgroup_buffers: [policy.slices_admitted.len][cgroup_length_max]u8,
     question_buffers: question.Buffers,
@@ -112,6 +116,7 @@ pub const Desktop = struct {
         }
         desktop.client = client;
         desktop.events = .empty;
+        desktop.presses_refused_count = 0;
         desktop.filter = .{
             .uid = uid,
             .pid_own = linux.getpid(),
@@ -155,6 +160,12 @@ pub const Desktop = struct {
     pub fn wait_until(desktop: *Desktop, deadline_ms: u64) notifications.Wait {
         assert(deadline_ms > 0);
         assert(desktop.events.count == 0);
+        if (desktop.presses_refused_count > 0) {
+            log.info("ignored {d} button presses that the notification server did not send", .{
+                desktop.presses_refused_count,
+            });
+            desktop.presses_refused_count = 0;
+        }
         for (0..wait_wakes_max) |_| {
             const now_ms = clock.monotonic_ms();
             const remaining_ms = if (now_ms < deadline_ms) deadline_ms - now_ms else 0;
@@ -298,7 +309,7 @@ pub const Desktop = struct {
         const signal = message orelse return 0;
         // A press sent to poomd alone by another client would otherwise answer the question.
         if (!desktop.client.signal_from_owner(signal)) {
-            log.info("ignoring a button press that the notification server did not send", .{});
+            desktop.presses_refused_count +|= 1;
             return 0;
         }
         const invoked = notifications.action_read(signal) orelse return 0;
