@@ -75,17 +75,36 @@ pub fn load(paths: Paths, records: []Record) u32 {
         .ok => |text| text,
         .missing => return 0,
         .failed => {
-            if (linux.errno(linux.rename(paths.path, paths.path_unreadable)) == .SUCCESS) {
-                log.info("could not read {s}; moved it to {s}", .{
-                    paths.path, paths.path_unreadable,
-                });
-            } else {
-                log.info("could not read {s}, nor move it aside", .{paths.path});
-            }
+            unreadable_set_aside(paths);
             return 0;
         },
     };
     return records_decode(.{ .text = text, .path = paths.path, .records = records });
+}
+
+/// Moves an unreadable file aside. An earlier one there gives way, and the log says so: of the
+/// two, the newer names the processes more likely to be paused still.
+fn unreadable_set_aside(paths: Paths) void {
+    assert(paths.path_unreadable.len > paths.path.len);
+    const fd = linux.AT.FDCWD;
+    const flags = linux.RENAME{ .NOREPLACE = true, .EXCHANGE = false, .WHITEOUT = false };
+    const moved = linux.renameat2(fd, paths.path, fd, paths.path_unreadable, flags);
+    const moved_errno = linux.errno(moved);
+    if (moved_errno == .SUCCESS) {
+        log.info("could not read {s}; moved it to {s}", .{ paths.path, paths.path_unreadable });
+        return;
+    }
+    if (moved_errno == .EXIST) {
+        if (linux.errno(linux.rename(paths.path, paths.path_unreadable)) == .SUCCESS) {
+            log.info("could not read {s}; moved it to {s}, replacing an earlier one", .{
+                paths.path, paths.path_unreadable,
+            });
+            return;
+        }
+    }
+    log.info("could not read {s}, nor move it aside ({s}); the next save replaces it", .{
+        paths.path, @tagName(moved_errno),
+    });
 }
 
 /// The records in `text`, read from `path`, which only the log names.
