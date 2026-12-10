@@ -267,7 +267,8 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
         if (write_errno == .INTR) continue;
         if (write_errno != .SUCCESS) break;
         if (got == 0) break;
-        assert(got <= bytes.len - written);
+        // The kernel's count is input: more than was asked is a failed write, not progress.
+        if (got > bytes.len - written) break;
         written += got;
     }
     assert(written <= bytes.len);
