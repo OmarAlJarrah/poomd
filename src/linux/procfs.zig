@@ -133,7 +133,8 @@ fn file_read_at(directory_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) Fil
         if (read_errno == .INTR) continue;
         if (read_errno != .SUCCESS) return .failed;
         if (got == 0) break;
-        assert(got <= buffer.len - length);
+        // The kernel's count is input: more than was asked is a failed read, not progress.
+        if (got > buffer.len - length) return .failed;
         length += got;
         if (length == buffer.len) return .failed;
     } else return .failed;

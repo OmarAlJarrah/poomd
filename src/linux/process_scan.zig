@@ -75,7 +75,8 @@ pub fn scan(filter: *const Filter, table: []Process) u32 {
         const got = linux.getdents64(fd, &directory_buffer, directory_buffer.len);
         if (linux.errno(got) != .SUCCESS) break;
         if (got == 0) break;
-        assert(got <= directory_buffer.len);
+        // The kernel's count is input: more than the buffer holds ends the scan, as a failure.
+        if (got > directory_buffer.len) break;
         count = entries_scan(filter, directory_buffer[0..got], table, count);
         if (count == table.len) break;
     }
