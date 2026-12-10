@@ -94,6 +94,8 @@ const match_owner = "type='signal',sender='org.freedesktop.DBus',path='/org/free
 comptime {
     assert(wait_messages_max > 0);
     assert(pending_max > 0);
+    // `owner_length` holds the length of the longest owner's name.
+    assert(owner_length_max <= std.math.maxInt(@FieldType(Client, "owner_length")));
 }
 
 /// No timeout for Notify: sd-bus drops a reply that comes after its call's timeout, but the
@@ -207,6 +209,9 @@ pub const Client = struct {
         if (change_read) |change| {
             client.owner_set(change.owner_new);
         } else {
+            // Only a bus that breaks the protocol sends a change poomd cannot read. Until the
+            // next change, no press counts, rather than one from a server poomd cannot name;
+            // asking the server again would block the loop, as server_check waits for a reply.
             client.owner_known = false;
         }
     }
