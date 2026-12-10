@@ -18,14 +18,15 @@
 //! The cost, roughly: a check reads /proc/meminfo every 500 ms. Only when RAM available is
 //! within twice the threshold, now or by the next check, does it scan /proc: the cgroup file of
 //! every process on the system, kernel threads included, then the status and stat files of those
-//! that qualify, two reads a file. Each of the two scan tables takes 192 KiB: 4096 processes of
-//! 40 bytes, and beside each its size when the window started.
+//! in app.slice and background.slice, two reads a file. Each of the two scan tables takes
+//! 192 KiB: 4096 processes of 40 bytes, and beside each its size when the window started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.7 KiB, and a check takes 39 to 48 us of CPU with
-//! the wait around it. A scan reads the cgroup files of some 560 processes and the status and
-//! stat files of the 104 that qualify, in 1.2 ms of CPU. One thread faults memory in at 4.4 GB/s
-//! in small pages, and at 14 GB/s in huge pages once memory is compacted.
+//! the wait around it. A scan reads the cgroup files of some 560 processes, and the status and
+//! stat files of those in the two slices, 104 of which qualify, in 1.2 ms of CPU. One thread
+//! faults memory in at 4.4 GB/s in small pages, and at 14 GB/s in huge pages once memory is
+//! compacted.
 //!
 //! On those 31 GiB the threshold is 4.6 GiB. Looking one interval ahead, poomd scans from the
 //! first check that finds memory near low by the next, and pauses at the first that finds it
