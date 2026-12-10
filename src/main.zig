@@ -144,8 +144,11 @@ comptime {
 var desktop: Desktop = undefined;
 var daemon: Daemon = undefined;
 var records: [Daemon.records_max]state_file.Record = undefined;
-var state_path_buffer: [256]u8 = undefined;
-var state_path_new_buffer: [256 + ".new".len]u8 = undefined;
+/// The state file's paths, XDG_RUNTIME_DIR's "/poomd.state" and the same with ".new", which the
+/// file is written to first. The kernel opens no path longer than PATH_MAX, its terminating zero
+/// included, so the longer of the two is held to it.
+var state_path_buffer: [linux.PATH_MAX - ".new".len]u8 = undefined;
+var state_path_new_buffer: [linux.PATH_MAX]u8 = undefined;
 var state_path: [:0]const u8 = undefined;
 var state_path_new: [:0]const u8 = undefined;
 
