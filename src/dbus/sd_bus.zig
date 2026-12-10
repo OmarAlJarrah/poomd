@@ -1,4 +1,5 @@
-//! The parts of libsystemd's sd-bus that poomd uses, declared as sd-bus.h declares them.
+//! The parts of libsystemd's sd-bus that poomd and the integration tests' stand-in notification
+//! server use, declared as sd-bus.h declares them.
 
 pub const Bus = opaque {};
 pub const Message = opaque {};
@@ -71,3 +72,30 @@ pub extern "c" fn sd_bus_call_async(
     usec: u64,
 ) c_int;
 pub extern "c" fn sd_bus_error_free(bus_error: *Error) void;
+
+// The stand-in notification server's side: owning a name, serving an object, replying, and
+// sending signals.
+pub extern "c" fn sd_bus_request_name(bus: *Bus, name: [*:0]const u8, flags: u64) c_int;
+pub extern "c" fn sd_bus_add_object(
+    bus: *Bus,
+    slot: ?*?*Slot,
+    path: [*:0]const u8,
+    callback: Callback,
+    userdata: ?*anyopaque,
+) c_int;
+pub extern "c" fn sd_bus_message_is_method_call(
+    message: *Message,
+    interface: ?[*:0]const u8,
+    member: ?[*:0]const u8,
+) c_int;
+pub extern "c" fn sd_bus_message_ref(message: *Message) ?*Message;
+pub extern "c" fn sd_bus_reply_method_return(call: *Message, types: ?[*:0]const u8, ...) c_int;
+pub extern "c" fn sd_bus_emit_signal(
+    bus: *Bus,
+    path: [*:0]const u8,
+    interface: [*:0]const u8,
+    member: [*:0]const u8,
+    types: ?[*:0]const u8,
+    ...,
+) c_int;
+pub extern "c" fn sd_bus_flush(bus: *Bus) c_int;

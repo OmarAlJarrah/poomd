@@ -24,10 +24,13 @@ const question = @import("question.zig");
 /// The most waits for messages in one interval, after which the desktop rests out the interval.
 const wait_wakes_max = 16;
 
-/// Plasma's system monitor, started by the user manager as a service of its own under
-/// app.slice: it outlives a restart of poomd, its memory is not counted as poomd's, and it takes
-/// none of poomd's limits, such as its system call filter. Only systemd-run, which returns once
-/// the service started, is poomd's child.
+/// Plasma's system monitor, the program that the question's third button opens.
+const monitor_program = "plasma-systemmonitor";
+
+/// The system monitor, started by the user manager as a service of its own under app.slice: it
+/// outlives a restart of poomd, its memory is not counted as poomd's, and it takes none of poomd's
+/// limits, such as its system call filter. Only systemd-run, which returns once the service
+/// started, is poomd's child.
 const monitor_argv = [_:null]?[*:0]const u8{
     "systemd-run",
     "--user",
@@ -35,8 +38,19 @@ const monitor_argv = [_:null]?[*:0]const u8{
     "--collect",
     "--slice=app.slice",
     "--",
-    "plasma-systemmonitor",
+    monitor_program,
 };
+
+comptime {
+    // The kernel names a process after its program's file, cut to 15 characters. That name is the
+    // one policy protects, or poomd could pause the monitor it opened for the user.
+    const program_name = std.fs.path.basename(monitor_program);
+    const name_kernel = program_name[0..@min(program_name.len, procfs.name_length_max)];
+    if (!std.mem.eql(u8, name_kernel, policy.name_monitor)) {
+        @compileError("policy.name_monitor must be \"" ++ name_kernel ++ "\", the name the " ++
+            "kernel gives " ++ monitor_program);
+    }
+}
 
 /// The question's buttons, keyed by the answers' names.
 const actions = actions: {
@@ -221,7 +235,7 @@ pub const Desktop = struct {
 
     fn monitor_open(_: *Desktop) void {
         comptime assert(monitor_argv[0] != null);
-        if (!process.spawn(&monitor_argv)) log.info("could not start plasma-systemmonitor", .{});
+        if (!process.spawn(&monitor_argv)) log.info("could not start " ++ monitor_program, .{});
     }
 
     fn event_record(userdata: ?*anyopaque, event: Event) void {
