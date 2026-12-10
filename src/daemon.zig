@@ -257,9 +257,16 @@ pub fn DaemonType(
             }
             const notification_id = reply.notification_id orelse {
                 const index = index_found orelse return;
-                log.info("the notification server refused the question about {s}", .{
-                    daemon.groups.get(index).name_slice(),
-                });
+                // An error from another sender than the server is the bus's, for no server.
+                if (reply.from_owner) {
+                    log.info("the notification server refused the question about {s}", .{
+                        daemon.groups.get(index).name_slice(),
+                    });
+                } else {
+                    log.info("no notification server answered the question about {s}", .{
+                        daemon.groups.get(index).name_slice(),
+                    });
+                }
                 daemon.group_ask_later(index, now_ms);
                 return;
             };
