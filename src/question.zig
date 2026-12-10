@@ -286,6 +286,9 @@ test text_write {
         .{ .within_ms = 99, .expected = "grew 32 MiB within 0.1 s, to 64 MiB." },
         .{ .within_ms = 100, .expected = "grew 32 MiB within 0.1 s, to 64 MiB." },
         .{ .within_ms = 101, .expected = "grew 32 MiB within 0.2 s, to 64 MiB." },
+        .{ .within_ms = 999, .expected = "grew 32 MiB within 1.0 s, to 64 MiB." },
+        .{ .within_ms = 1000, .expected = "grew 32 MiB within 1.0 s, to 64 MiB." },
+        .{ .within_ms = 1001, .expected = "grew 32 MiB within 1.1 s, to 64 MiB." },
     };
     subject.process.size_bytes = 64 * mib;
     for (span_cases) |case| {
@@ -349,6 +352,8 @@ test text_write {
         longest.body,
         "within 18446744073709551.7 s",
     ) != null);
+    try std.testing.expectEqual(summary_length_max, longest.summary.len);
+    try std.testing.expectEqual(body_length_max, longest.body.len);
 }
 
 test size_format {
@@ -368,5 +373,51 @@ test size_format {
     var buffer: [size_length_max]u8 = undefined;
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.expected, size_format(case.bytes, &buffer));
+    }
+}
+
+test text_write_available_percent {
+    // Available RAM rounds down to a whole percent across threshold and u64 boundaries.
+    const max_u64 = std.math.maxInt(u64);
+    const total_100 = 100 * gib;
+    const cases = [_]struct { total: u64, available: u64, expected: u32 }{
+        .{ .total = total_100, .available = 0, .expected = 0 },
+        .{ .total = total_100, .available = 1, .expected = 0 },
+        .{ .total = total_100, .available = gib - 1, .expected = 0 },
+        .{ .total = total_100, .available = gib, .expected = 1 },
+        .{ .total = total_100, .available = 15 * gib - 1, .expected = 14 },
+        .{ .total = total_100, .available = 15 * gib, .expected = 15 },
+        .{ .total = total_100, .available = total_100 - 1, .expected = 99 },
+        .{ .total = total_100, .available = total_100, .expected = 100 },
+        .{ .total = max_u64, .available = max_u64 - 1, .expected = 99 },
+        .{ .total = max_u64, .available = max_u64, .expected = 100 },
+    };
+    for (cases) |case| {
+        const memory = procfs.Memory{
+            .ram_bytes_total = case.total,
+            .ram_bytes_available = case.available,
+            .swap_bytes_free = 0,
+        };
+        try std.testing.expectEqual(case.expected, text_write_available_percent(memory));
+    }
+}
+
+test text_write_span_tenths {
+    // Spans round up to tenths of a second, clamp at 0.1 s, and handle u64 max.
+    const cases = [_]struct { within_ms: u64, whole: u64, tenth: u64 }{
+        .{ .within_ms = 0, .whole = 0, .tenth = 1 },
+        .{ .within_ms = 1, .whole = 0, .tenth = 1 },
+        .{ .within_ms = 99, .whole = 0, .tenth = 1 },
+        .{ .within_ms = 100, .whole = 0, .tenth = 1 },
+        .{ .within_ms = 101, .whole = 0, .tenth = 2 },
+        .{ .within_ms = 999, .whole = 1, .tenth = 0 },
+        .{ .within_ms = 1000, .whole = 1, .tenth = 0 },
+        .{ .within_ms = 1001, .whole = 1, .tenth = 1 },
+        .{ .within_ms = std.math.maxInt(u64), .whole = 18446744073709551, .tenth = 7 },
+    };
+    for (cases) |case| {
+        const span = text_write_span_tenths(case.within_ms);
+        try std.testing.expectEqual(case.whole, span.whole);
+        try std.testing.expectEqual(case.tenth, span.tenth);
     }
 }
