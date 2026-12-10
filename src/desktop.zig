@@ -153,7 +153,10 @@ pub const Desktop = struct {
             if (clock.monotonic_ms() >= deadline_ms) return .connected;
         }
         const now_ms = clock.monotonic_ms();
-        if (now_ms < deadline_ms) clock.sleep_ms(deadline_ms - now_ms);
+        if (now_ms < deadline_ms) {
+            const slept = clock.sleep_ms(deadline_ms - now_ms);
+            if (!slept) log.info("could not rest out the interval", .{});
+        }
         return .connected;
     }
 

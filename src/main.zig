@@ -232,7 +232,10 @@ fn desktop_open(cgroup_required: []const u8) void {
         log.info("no notification server yet (attempt {d} of {d})", .{
             attempt + 1, server_attempts_max,
         });
-        if (attempt + 1 < server_attempts_max) clock.sleep_ms(server_attempt_interval_ms);
+        if (attempt + 1 < server_attempts_max) {
+            const slept = clock.sleep_ms(server_attempt_interval_ms);
+            if (!slept) log.info("could not wait out the interval between attempts", .{});
+        }
     } else {
         client.deinit();
         exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
