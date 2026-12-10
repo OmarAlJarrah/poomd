@@ -111,7 +111,9 @@ A process is identified by its PID and start time, and signalled through a pidfd
 kernel has reused is never signalled. Paused, quitting and spared processes are recorded in
 `$XDG_RUNTIME_DIR/poomd.state`, so a restart of poomd asks again about the processes it left
 paused and honours pending Quit deadlines within 60 seconds. Stopping poomd leaves paused
-processes paused; starting it again asks about them.
+processes paused; starting it again asks about them. A state file that poomd cannot read is
+moved to `poomd.state.unreadable` beside it, rather than replaced, so that the processes it
+names can still be found.
 
 ## It refuses to run when
 
