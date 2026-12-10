@@ -434,10 +434,20 @@ test "dir_open: reads cgroup, status and stat from this test's pinned /proc dire
     try std.testing.expect(status_read_at(dir_fd) != null);
     try std.testing.expect(stat_read_at(dir_fd) != null);
 
-    // Prefix read keeps the beginning of cmdline even in a tiny buffer; readlink_at reads cwd.
-    var tiny: [4]u8 = undefined;
-    const prefix = file_read_prefix_at(dir_fd, "cmdline", &tiny).?;
-    try std.testing.expect(prefix.bytes.len > 0);
+    // Prefix read distinguishes an exact-fit buffer from a truncated one; readlink_at reads cwd.
+    var full_buf: [4096]u8 = undefined;
+    const full = file_read_prefix_at(dir_fd, "cmdline", &full_buf).?;
+    try std.testing.expect(full.bytes.len > 1);
+    try std.testing.expect(!full.truncated);
+    var exact_buf: [4096]u8 = undefined;
+    const exact = file_read_prefix_at(dir_fd, "cmdline", exact_buf[0..full.bytes.len]).?;
+    try std.testing.expectEqualSlices(u8, full.bytes, exact.bytes);
+    try std.testing.expect(!exact.truncated);
+    var short_buf: [4096]u8 = undefined;
+    const short = file_read_prefix_at(dir_fd, "cmdline", short_buf[0 .. full.bytes.len - 1]).?;
+    try std.testing.expectEqualSlices(u8, full.bytes[0 .. full.bytes.len - 1], short.bytes);
+    try std.testing.expect(short.truncated);
+
     var cwd_buf: [linux.PATH_MAX]u8 = undefined;
     const cwd = readlink_at(dir_fd, "cwd", &cwd_buf).?;
     try std.testing.expect(cwd.len > 0);

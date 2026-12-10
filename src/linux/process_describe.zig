@@ -104,11 +104,11 @@ pub fn command_format(
     for (trimmed, cmdline_joined[0..trimmed.len]) |byte, *out| {
         out.* = if (byte == 0) ' ' else byte;
     }
-    const sanitized_len = process_scan.text_sanitize(
+    const sanitized_length = process_scan.text_sanitize(
         cmdline_joined[0..trimmed.len],
         &cmdline_sanitized,
     );
-    const sanitized = cmdline_sanitized[0..sanitized_len];
+    const sanitized = cmdline_sanitized[0..sanitized_length];
     if (!truncated) {
         if (sanitized.len <= command_length_max) {
             @memcpy(buffer[0..sanitized.len], sanitized);
@@ -135,8 +135,8 @@ pub fn directory_format(
     assert(raw.len <= linux.PATH_MAX);
     if (raw.len == 0) return "";
     const candidate = home_shorten(raw, home, &cwd_shortened);
-    const sanitized_len = process_scan.text_sanitize(candidate, &cwd_sanitized);
-    const sanitized = cwd_sanitized[0..sanitized_len];
+    const sanitized_length = process_scan.text_sanitize(candidate, &cwd_sanitized);
+    const sanitized = cwd_sanitized[0..sanitized_length];
     if (sanitized.len <= directory_length_max) {
         @memcpy(buffer[0..sanitized.len], sanitized);
         return buffer[0..sanitized.len];
@@ -188,8 +188,8 @@ pub fn application_from_unit(
             if (dash + 1 < cleaned.len) cleaned = cleaned[dash + 1 ..];
         }
     }
-    const sanitized_len = process_scan.text_sanitize(cleaned, &unit_sanitized);
-    const sanitized = unit_sanitized[0..sanitized_len];
+    const sanitized_length = process_scan.text_sanitize(cleaned, &unit_sanitized);
+    const sanitized = unit_sanitized[0..sanitized_length];
     const end = utf8_prefix_end(sanitized, application_length_max);
     @memcpy(buffer[0..end], sanitized[0..end]);
     assert(end <= application_length_max);
@@ -244,12 +244,14 @@ fn systemd_unescape(text: []const u8, output: []u8) []const u8 {
         if (in_index >= text.len) break;
         if (out_index == output.len) break;
         if (in_index + 3 < text.len) {
-            if (text[in_index] == '\\' and text[in_index + 1] == 'x') {
-                if (hex_byte(text[in_index + 2 ..][0..2])) |byte| {
-                    output[out_index] = byte;
-                    out_index += 1;
-                    in_index += 4;
-                    continue;
+            if (text[in_index] == '\\') {
+                if (text[in_index + 1] == 'x') {
+                    if (hex_byte(text[in_index + 2 ..][0..2])) |byte| {
+                        output[out_index] = byte;
+                        out_index += 1;
+                        in_index += 4;
+                        continue;
+                    }
                 }
             }
         }
@@ -262,9 +264,9 @@ fn systemd_unescape(text: []const u8, output: []u8) []const u8 {
 }
 
 fn hex_byte(digits: *const [2]u8) ?u8 {
-    const hi = hex_digit(digits[0]) orelse return null;
-    const lo = hex_digit(digits[1]) orelse return null;
-    return (@as(u8, hi) << 4) | lo;
+    const high = hex_digit(digits[0]) orelse return null;
+    const low = hex_digit(digits[1]) orelse return null;
+    return (@as(u8, high) << 4) | low;
 }
 
 fn hex_digit(character: u8) ?u4 {
@@ -442,9 +444,15 @@ test application_from_unit {
         try testing.expectEqualStrings(case.app, application_from_unit(case.unit, &buffer));
     }
 
-    // Long unit name cuts at 64 bytes without splitting UTF-8.
-    const long_unit: [80]u8 = @splat('q');
-    try testing.expectEqual(application_length_max, application_from_unit(&long_unit, &buffer).len);
+    // Long unit name cuts at 64 bytes without splitting a multi-byte UTF-8 character.
+    var long_unit: [80]u8 = @splat('q');
+    // Place a 3-byte euro sign across bytes 63, 64, 65 so cutting at 64 stops at byte 63.
+    long_unit[63] = 0xE2;
+    long_unit[64] = 0x82;
+    long_unit[65] = 0xAC;
+    const cut_unit = application_from_unit(&long_unit, &buffer);
+    try testing.expectEqual(63, cut_unit.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut_unit));
 
     // Nested cgroup paths extract the first component below the admitted slice.
     const slice = "/user.slice/user-1000.slice/user@1000.service/app.slice/";
