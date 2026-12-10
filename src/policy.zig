@@ -7,6 +7,7 @@ const procfs = @import("linux/procfs.zig");
 const Identity = @import("linux/process.zig").Identity;
 const Process = @import("linux/process_scan.zig").Process;
 const name_length_max = @import("linux/process_scan.zig").name_length_max;
+const name_sanitize = @import("linux/process_scan.zig").name_sanitize;
 
 /// The user manager's slices whose processes qualify: applications and background services.
 /// The desktop itself lives in session.slice, which is not here.
@@ -37,7 +38,17 @@ pub const names_protected = [_][]const u8{
 };
 
 comptime {
-    for (names_protected) |name| assert(name.len <= name_length_max);
+    // Sanitizing a name at compile time takes a few branches a byte, past the default quota.
+    @setEvalBranchQuota(20 * name_length_max * names_protected.len);
+    for (names_protected) |name| {
+        assert(name.len > 0);
+        assert(name.len <= name_length_max);
+        // The scan compares a process's name once made safe, so a protected name that
+        // `name_sanitize` would change could never match, and would protect nothing.
+        var sanitized: [name_length_max]u8 = undefined;
+        const length = name_sanitize(name, &sanitized);
+        assert(std.mem.eql(u8, sanitized[0..length], name));
+    }
     for (slices_admitted) |slice| assert(std.mem.endsWith(u8, slice, ".slice"));
 }
 
