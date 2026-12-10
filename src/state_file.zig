@@ -309,6 +309,8 @@ test "line_encode and line_decode: what is written reads back the same" {
 }
 
 test "line_decode: a name that is not valid, printable UTF-8 is made safe" {
+    // A person may edit the file: an invalid byte, a C1 control and a bidirectional override in
+    // a recorded name each become '?', byte for byte, as a scan makes them.
     const decoded = line_decode("paused 1 2 3 4 a\xffb").?;
     try testing.expectEqualStrings("a?b", decoded.paused.process.name_slice());
     const control = line_decode("paused 1 2 3 4 a\xc2\x9b\xe2\x80\xae").?;
