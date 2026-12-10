@@ -472,9 +472,9 @@ fn density_check(totals: *Totals) void {
 
 /// Zig compiles only the functions that code reaches, so one that no code names is never even
 /// type-checked. An exported function is compiled all the same, and exempt. A name counts in
-/// code alone, not in a comment or a literal. Names are matched across the tree: a name that two
-/// functions share passes when either is named, and a function named only by one that nothing
-/// calls passes until that one goes.
+/// code alone, not in a comment or a literal. Names are matched by their text across the tree, so
+/// a function passes when code says its name for anything: another function, a field, a variable.
+/// A function named only by one that nothing calls passes until that one goes.
 fn function_called_check(totals: *Totals) void {
     for (totals.declarations.items) |declaration| {
         if (declaration.exported) continue;

@@ -138,8 +138,8 @@ file under `src/` (new files are picked up automatically):
 - `main.zig`'s test block imports every file, or Zig would compile none of its tests.
 - Code names every function that has a body, outside comments and literals, or Zig would never
   compile it. `main` and `build`, which what runs them calls, are exempt, and so are exported
-  functions, which Zig compiles anyway. Names are matched across the tree, so a name two
-  functions share passes when either is named.
+  functions, which Zig compiles anyway. Names are matched by their text across the tree, so a
+  function passes when code says its name for anything: another function, a field, a variable.
 - Function and file names are `snake_case`; a function that returns a type is TitleCase ending
   in `Type`.
 - Comments have a space after the slashes, after code too. Tidy finds a comment as the compiler
