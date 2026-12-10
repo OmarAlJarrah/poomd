@@ -80,13 +80,13 @@ pub fn state_from_letter(letter: u8) State {
 /// Current memory size of `identity`, or null when gone (zombie included) or PID was reused.
 pub fn size_of(identity: Identity) ?u64 {
     assert(identity.pid > 0);
-    const dir_fd = procfs.dir_open(identity.pid) orelse return null;
-    defer _ = linux.close(dir_fd);
+    const directory_fd = procfs.directory_open(identity.pid) orelse return null;
+    defer _ = linux.close(directory_fd);
 
-    const stat = procfs.stat_read_at(dir_fd) orelse return null;
+    const stat = procfs.stat_read_at(directory_fd) orelse return null;
     if (stat.start_ticks != identity.start_ticks) return null;
     if (state_from_letter(stat.state) == .gone) return null;
-    const status = procfs.status_read_at(dir_fd) orelse return null;
+    const status = procfs.status_read_at(directory_fd) orelse return null;
     return status.size_bytes();
 }
 
