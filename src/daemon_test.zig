@@ -348,6 +348,10 @@ test "an answer whose signal fails keeps the process paused, and asks again late
     try testing.expectEqual(0, daemon.pauses.count);
 }
 
+const server_stopped = Event{ .server_change = .{ .owner_left = true } };
+const server_started = Event{ .server_change = .{ .owner_left = false } };
+const server_replaced = Event{ .server_change = .{ .owner_left = true } };
+
 test "a server change takes the question off the screen, and asks it once more at once" {
     // The server stops, then starts again through the call that asks once more, as D-Bus
     // activation does: the reply to that call is the question on screen, not one to close.
@@ -357,14 +361,14 @@ test "a server change takes the question off the screen, and asks it once more a
     tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
 
     daemon.state_dirty = false;
-    tick_with(&daemon, .server_change, 1500);
+    tick_with(&daemon, server_stopped, 1500);
     try testing.expect(daemon.state_dirty); // Notification 7 is no longer recorded.
     try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
 
     // The server that the call started: the call stays on its way, and nothing is recorded.
     daemon.state_dirty = false;
-    tick_with(&daemon, .server_change, 2000);
+    tick_with(&daemon, server_started, 2000);
     try testing.expect(!daemon.state_dirty);
     try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(2, daemon.pauses.get(0).request);
@@ -375,22 +379,42 @@ test "a server change takes the question off the screen, and asks it once more a
     try testing.expectEqual(2, simulation.request_last);
 }
 
-test "a question that failed as the server left is asked again when a server starts" {
-    // The server leaves with question 1 unanswered: the bus answers it with an error, which waits
-    // the repeat interval, but a server that starts meanwhile is asked at once.
+test "a question on its way when the server stops is asked again at once" {
+    // The server leaves with question 1 unanswered: it is asked again without waiting for the
+    // error that the bus answers it with, which then changes nothing.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
 
-    tick_with(&daemon, .server_change, 1000);
-    try testing.expectEqual(1, simulation.request_last);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = null } }, 1000);
-    daemon.tick(&.{}, 2000);
-    try testing.expectEqual(1, simulation.request_last);
-
-    tick_with(&daemon, .server_change, 3000);
+    tick_with(&daemon, server_stopped, 1000);
     try testing.expectEqual(2, simulation.request_last);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = null } }, 1000);
     try testing.expectEqual(2, daemon.pauses.get(0).request);
+
+    tick_with(&daemon, server_started, 3000);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 8 } }, 3500);
+    try testing.expectEqual(8, daemon.pauses.get(0).notification_id);
+    try testing.expectEqual(2, simulation.request_last);
+}
+
+test "a replaced server's late answer is ignored, and the new server is asked" {
+    // A server replaces the one that question 1 went to, which stays on the bus and answers late
+    // with notification 6. The new server gives the second question the same ID: only its button
+    // answers, and the old server's 6 is neither recorded nor closed.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    tick_with(&daemon, server_replaced, 1000);
+    try testing.expectEqual(2, simulation.request_last);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 6 } }, 1500);
+    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+    try testing.expect(!simulation.closed(6));
+
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 6 } }, 2000);
+    try testing.expectEqual(6, daemon.pauses.get(0).notification_id);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 6, .answer = .kill } }, 2500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
 }
 
 test "a notification closed unanswered is asked again after the repeat interval" {

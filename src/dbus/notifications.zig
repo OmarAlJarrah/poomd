@@ -406,3 +406,15 @@ pub fn closed_read(message: *Message) ?u32 {
     if (notification_id == 0) return null;
     return notification_id;
 }
+
+/// Whether a NameOwnerChanged signal says that a server had the name before; null when it is
+/// unreadable or names another service.
+pub fn owner_left_read(message: *Message) ?bool {
+    var name: [*:0]const u8 = undefined;
+    var owner_old: [*:0]const u8 = undefined;
+    var owner_new: [*:0]const u8 = undefined;
+    const read = sd_bus.sd_bus_message_read(message, "sss", &name, &owner_old, &owner_new);
+    if (read <= 0) return null;
+    if (!std.mem.eql(u8, std.mem.span(name), destination)) return null;
+    return owner_old[0] != 0;
+}

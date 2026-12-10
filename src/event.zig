@@ -8,6 +8,8 @@ pub const Event = union(enum) {
     notify_reply: struct { request: u64, notification_id: ?u32 },
     action: struct { notification_id: u32, answer: Answer },
     closed: struct { notification_id: u32 },
-    /// The notification server started or stopped, so no notification of poomd's is on screen.
-    server_change,
+    /// The notification server started, stopped or was replaced, so no notification of poomd's is
+    /// on screen. `owner_left` says whether a server had the name before: the questions on their
+    /// way went to that server.
+    server_change: struct { owner_left: bool },
 };

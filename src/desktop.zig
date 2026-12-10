@@ -306,8 +306,10 @@ pub const Desktop = struct {
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        assert(message != null);
-        event_record(userdata, .server_change);
+        // Unread, the change counts as a server leaving: a question asked twice is the lesser
+        // harm than one that no server will answer.
+        const owner_left = notifications.owner_left_read(message orelse return 0) orelse true;
+        event_record(userdata, .{ .server_change = .{ .owner_left = owner_left } });
         return 0;
     }
 };

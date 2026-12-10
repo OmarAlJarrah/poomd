@@ -96,6 +96,11 @@ pub fn DaemonType(
         /// The processes the user resumed, never to be paused again; the oldest goes first.
         spared: BoundedArrayType(Identity, limits.spared_max),
         episode_pause_count: u32,
+        /// The last question sent, and the last sent before a server last left the name. The bus
+        /// delivers a question to the server that has the name when it is sent, so a reply to
+        /// one up to `request_stale_last` comes from a server that no longer has it.
+        request_last: u64,
+        request_stale_last: u64,
         /// Whether pauses or spared changed since the state file was last written.
         state_dirty: bool,
 
@@ -118,6 +123,8 @@ pub fn DaemonType(
                 .pauses = .empty,
                 .spared = .empty,
                 .episode_pause_count = 0,
+                .request_last = 0,
+                .request_stale_last = 0,
                 .state_dirty = false,
             };
         }
@@ -177,6 +184,9 @@ pub fn DaemonType(
             switch (event.*) {
                 .notify_reply => |reply| {
                     assert(reply.request > 0);
+                    // No pause waits for it, and a notification it names is a server's that no
+                    // longer has the name, which a close sent to the name would not reach.
+                    if (reply.request <= daemon.request_stale_last) return;
                     const index = daemon.pause_find_request(reply.request) orelse {
                         // Answered, or gone, while the question was on its way.
                         const notification_id = reply.notification_id orelse return;
@@ -216,16 +226,21 @@ pub fn DaemonType(
                     pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
-                .server_change => daemon.server_change(now_ms),
+                .server_change => |change| daemon.server_change(change.owner_left, now_ms),
             }
         }
 
-        /// The notification server started or stopped, so no notification of poomd's is on
-        /// screen: each pause is asked about again at once. A question on its way stays on its
-        /// way. The bus holds a call made while no server runs, starts one through D-Bus
-        /// activation, and delivers the call to it; it answers a call to a server that left with
-        /// an error, which reschedules the question. Asking again would show it twice.
-        fn server_change(daemon: *Daemon, now_ms: u64) void {
+        /// The notification server started, stopped or was replaced, so no notification of
+        /// poomd's is on screen: each pause is asked about again at once.
+        ///
+        /// A question on its way went to the server that had the name when it was sent. When no
+        /// server had it, the bus holds the call, starts a server through D-Bus activation and
+        /// delivers the call to it: the question stays on its way, or it would show twice. When
+        /// a server left the name, the question went to that server, which may never answer
+        /// once replaced: it is asked again, and the old server's reply is ignored.
+        fn server_change(daemon: *Daemon, owner_left: bool, now_ms: u64) void {
+            assert(daemon.request_stale_last <= daemon.request_last);
+            if (owner_left) daemon.request_stale_last = daemon.request_last;
             for (daemon.pauses.slice_mutable()) |*pause| {
                 // A reply sets the notification and ends the request together.
                 if (pause.request != 0) assert(pause.notification_id == 0);
@@ -233,6 +248,7 @@ pub fn DaemonType(
                     pause.notification_id = 0;
                     daemon.state_dirty = true;
                 }
+                if (owner_left) pause.request = 0;
                 pause.ask_due_ms = now_ms;
             }
         }
@@ -510,6 +526,7 @@ pub fn DaemonType(
             if (effects.question_send(daemon.context, &pause.process)) |request| {
                 assert(request > 0);
                 pause.request = request;
+                daemon.request_last = @max(daemon.request_last, request);
             } else {
                 pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                 log.info("could not ask about {s}; asking again later", .{
