@@ -49,6 +49,12 @@ var cwd_sanitized: [linux.PATH_MAX]u8 = undefined;
 var unit_unescaped: [linux.PATH_MAX]u8 = undefined;
 var unit_sanitized: [linux.PATH_MAX]u8 = undefined;
 
+/// The static scratch buffers this file keeps, for main's locked-memory budget check.
+pub const buffers_bytes = @sizeOf(@TypeOf(cmdline_raw)) + @sizeOf(@TypeOf(cmdline_joined)) +
+    @sizeOf(@TypeOf(cmdline_sanitized)) + @sizeOf(@TypeOf(cwd_raw)) +
+    @sizeOf(@TypeOf(cwd_shortened)) + @sizeOf(@TypeOf(cwd_sanitized)) +
+    @sizeOf(@TypeOf(unit_unescaped)) + @sizeOf(@TypeOf(unit_sanitized));
+
 /// Reads the command line (only when `options.stopped`), the working directory and the
 /// application of `identity` into `buffers`, then checks the start time; returns empty when the
 /// process is gone or its start time changed.
@@ -60,28 +66,28 @@ pub fn describe(
     assert(identity.pid > 0);
     assert(options.cgroups_admitted.len > 0);
 
-    const dir_fd = procfs.dir_open(identity.pid) orelse return .empty;
-    defer _ = linux.close(dir_fd);
+    const directory_fd = procfs.directory_open(identity.pid) orelse return .empty;
+    defer _ = linux.close(directory_fd);
 
     const command: []const u8 = if (options.stopped) cmd: {
-        const prefix = procfs.file_read_prefix_at(dir_fd, "cmdline", &cmdline_raw) orelse
+        const prefix = procfs.file_read_prefix_at(directory_fd, "cmdline", &cmdline_raw) orelse
             break :cmd "";
         break :cmd command_format(prefix.bytes, prefix.truncated, &buffers.command);
     } else "";
 
     const directory: []const u8 = dir: {
-        const raw = procfs.readlink_at(dir_fd, "cwd", &cwd_raw) orelse break :dir "";
+        const raw = procfs.readlink_at(directory_fd, "cwd", &cwd_raw) orelse break :dir "";
         break :dir directory_format(raw, options.home, &buffers.directory);
     };
 
     const application: []const u8 = app: {
-        const cgroup = procfs.cgroup_read_at(dir_fd) orelse break :app "";
+        const cgroup = procfs.cgroup_read_at(directory_fd) orelse break :app "";
         const unit = cgroup_unit_extract(cgroup, options.cgroups_admitted) orelse break :app "";
         break :app application_from_unit(unit, &buffers.application);
     };
 
     // Re-read stat after all description reads so a reused PID never leaks another process's text.
-    const stat = procfs.stat_read_at(dir_fd) orelse return .empty;
+    const stat = procfs.stat_read_at(directory_fd) orelse return .empty;
     if (stat.start_ticks != identity.start_ticks) return .empty;
 
     return .{
