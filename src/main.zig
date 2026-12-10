@@ -24,10 +24,11 @@
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with
-//! the wait around it. A scan reads the cgroup files of some 560 processes, and the status and
-//! stat files of those in the two slices, 104 of which qualify, in 1.2 ms of CPU. One thread
-//! faults memory in at 4.4 GB/s in small pages, and at 14 GB/s in huge pages once memory is
-//! compacted.
+//! the wait around it. One thread faults memory in at 4.4 GB/s in small pages, and at 14 GB/s in
+//! huge pages once memory is compacted. On the same machine, at 0388eaf, a commit of the branch
+//! of #11 that `git fetch origin pull/11/head` brings, a scan of some 570 processes, about 130 of
+//! which qualify, takes 1.5 ms of CPU, where it took 1.35 ms at b80212c, before the pinned
+//! directory: the median of nine runs of 400 scans, on one performance core.
 //!
 //! On those 31 GiB the threshold is 4.6 GiB. Looking one interval ahead, poomd scans from the
 //! first check that finds memory near low by the next, and pauses at the first that finds it
@@ -228,8 +229,8 @@ fn desktop_open(cgroup_required: []const u8) void {
     const client = notifications.Client.open(call_timeout_us) orelse
         exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
     desktop.init(client, cgroup_required);
-    // Subscribed before the server is asked its name, which tells the client the name's first
-    // owner: every later change then comes as a signal, read after that reply.
+    // Subscribed before the bus is asked who has the name, which the pass over received messages
+    // below ends with: every later change then comes as a signal, after the bus's answer.
     if (!desktop.subscribe()) {
         desktop.deinit();
         exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
@@ -248,10 +249,11 @@ fn desktop_open(cgroup_required: []const u8) void {
         exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
     }
     // The signals that came while poomd waited for the server, changes of owner among them,
-    // become events now, which the first tick applies before it asks anything. Read after it,
-    // a change older than the server's reply would count its questions as sent to a server
-    // that left, and have them asked twice.
-    switch (desktop.wait_until(clock.monotonic_ms())) {
+    // become events now, as many as the event queue holds, which the first tick applies before
+    // it asks anything. Read after it, a change older than the server's reply would count its
+    // questions as sent to a server that left, and have them asked twice. The pass ends by asking
+    // the bus who has the name: its answer comes before any reply to the first tick's questions.
+    switch (desktop.received_process()) {
         .connected => {},
         .disconnected => {
             desktop.deinit();

@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (!grow(plan)) return @backingInt(Exit.memory_refused);
     std.debug.print("integration-grower: holding {d} MiB\n", .{plan.total_mib});
     for (0..hold_ms / interval_ms_max) |_| {
-        if (!clock.sleep_ms(interval_ms_max)) woke_early();
+        if (!clock.sleep_ms(interval_ms_max)) main_woke_early();
     }
     return @backingInt(Exit.grown);
 }
@@ -116,7 +116,7 @@ fn grow(plan: Plan) bool {
         taken_mib += step_mib;
         std.debug.print("integration-grower: {d} MiB\n", .{taken_mib});
         if (taken_mib == plan.total_mib) break;
-        if (!clock.sleep_ms(plan.interval_ms)) woke_early();
+        if (!clock.sleep_ms(plan.interval_ms)) main_woke_early();
     } else unreachable; // A step takes 1 MiB at least, so total_mib_max steps take any plan.
     assert(taken_mib == plan.total_mib);
     return true;
@@ -193,7 +193,7 @@ fn limit_set(text: []const u8) bool {
     return true;
 }
 
-fn woke_early() void {
+fn main_woke_early() void {
     std.debug.print("integration-grower: the kernel cut a sleep short\n", .{});
 }
 

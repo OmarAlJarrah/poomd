@@ -2,9 +2,14 @@
 //! system monitor. CachyOS and Arch Linux with KDE Plasma come first, which shows in the
 //! system monitor's command, and in the monitor's name among the protected processes.
 //!
-//! The bus callbacks run inside a wait, and record events, which the next tick applies. They
-//! act on nothing: they only keep the client's own books, the slot of a call answered and the
-//! owner of the server's name, so that the client can tell the next reply's server.
+//! The bus callbacks run inside a wait, and record events, which the next tick applies. They act on
+//! nothing: they only keep books, which the loop reads once they are done. The client keeps the
+//! slot of a call answered; the owner of the server's name, so that it can tell the next reply's
+//! server, with the last call sent before a server left the name, up to which a call may be
+//! released for a new one, and whether the last answer to its question about the owner left it
+//! unknown, so that it asks again at the next interval; and the notifications that a server without
+//! the name showed, which it closes after the pass. The desktop counts the button presses it
+//! ignored, and logs them once a wait, and once more as poomd exits.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -82,6 +87,13 @@ pub const Desktop = struct {
     filter: process_scan.Filter,
     /// Every message a wait handles runs one callback at most, which records one event at most.
     events: BoundedArrayType(Event, wait_wakes_max * notifications.wait_messages_max),
+    /// The button presses refused since the last wait began, as sent by another client than the
+    /// server: counted, and logged once a wait, so that a client sending them cannot flood the
+    /// journal.
+    presses_refused_count: u32,
+    /// The button presses ignored since the last wait began while poomd could not tell which
+    /// server has the name, after a change of owner it could not read: maybe the server's own.
+    presses_owner_unknown_count: u32,
     cgroups: [policy.slices_admitted.len][]const u8,
     cgroup_buffers: [policy.slices_admitted.len][cgroup_length_max]u8,
     question_buffers: question.Buffers,
@@ -112,6 +124,8 @@ pub const Desktop = struct {
         }
         desktop.client = client;
         desktop.events = .empty;
+        desktop.presses_refused_count = 0;
+        desktop.presses_owner_unknown_count = 0;
         desktop.filter = .{
             .uid = uid,
             .pid_own = linux.getpid(),
@@ -125,6 +139,9 @@ pub const Desktop = struct {
 
     /// Releases the bus connection and every owned sd-bus slot.
     pub fn deinit(desktop: *Desktop) void {
+        // The counts of the last wait, which the next would have logged: every exit comes here,
+        // but a stop by a signal, which poomd does not catch, and which loses them.
+        desktop.counts_log();
         desktop.client.deinit();
     }
 
@@ -139,12 +156,49 @@ pub const Desktop = struct {
         );
     }
 
+    /// Logs what the callbacks counted since it last did, once, so that a client sending presses
+    /// cannot flood the journal, and resets the counts.
+    fn counts_log(desktop: *Desktop) void {
+        if (desktop.presses_refused_count > 0) {
+            log.info("ignored {d} button presses that the notification server did not send", .{
+                desktop.presses_refused_count,
+            });
+            desktop.presses_refused_count = 0;
+        }
+        if (desktop.presses_owner_unknown_count > 0) {
+            log.info("ignored {d} button presses: which server has the name is not known", .{
+                desktop.presses_owner_unknown_count,
+            });
+            desktop.presses_owner_unknown_count = 0;
+        }
+        const unclosed = desktop.client.strangers_unclosed_take();
+        if (unclosed > 0) {
+            log.info("could not close {d} notifications from a server that left the name", .{
+                unclosed,
+            });
+        }
+        assert(desktop.presses_refused_count == 0);
+        assert(desktop.presses_owner_unknown_count == 0);
+    }
+
+    /// Handles the messages that came while poomd started, before its first tick. A message
+    /// records one event at most, so it handles as many as the event queue holds; any more wait
+    /// for the first wait.
+    pub fn received_process(desktop: *Desktop) notifications.Wait {
+        assert(desktop.events.count == 0);
+        const received = desktop.client.received_process(desktop.events.buffer.len);
+        assert(desktop.events.count <= desktop.events.buffer.len);
+        return received;
+    }
+
     /// Handles bus messages until `deadline_ms`; when messages keep coming, rests out the
     /// interval after `wait_wakes_max` of them, so that the pace stays poomd's own. A tick that
     /// overran the deadline still gets one pass over the messages that came meanwhile.
     pub fn wait_until(desktop: *Desktop, deadline_ms: u64) notifications.Wait {
         assert(deadline_ms > 0);
         assert(desktop.events.count == 0);
+        desktop.counts_log();
+        desktop.client.owner_ask_retry();
         for (0..wait_wakes_max) |_| {
             const now_ms = clock.monotonic_ms();
             const remaining_ms = if (now_ms < deadline_ms) deadline_ms - now_ms else 0;
@@ -292,7 +346,11 @@ pub const Desktop = struct {
         const signal = message orelse return 0;
         // A press sent to poomd alone by another client would otherwise answer the question.
         if (!desktop.client.signal_from_owner(signal)) {
-            log.info("ignoring a button press that the notification server did not send", .{});
+            if (desktop.client.owner_known) {
+                desktop.presses_refused_count +|= 1;
+            } else {
+                desktop.presses_owner_unknown_count +|= 1;
+            }
             return 0;
         }
         const invoked = notifications.action_read(signal) orelse return 0;

@@ -226,10 +226,13 @@ pub fn DaemonType(
             assert(notification_id > 0);
             if (!reply.from_owner) {
                 // Shown by a server that has left the name, whose change came first and asked
-                // again: no button of it answers, and a close would reach another notification.
+                // again, or sent by another client first with the call's serial, which a bus that
+                // delivers replies nobody asked for lets it do. No button of it answers, and a
+                // close sent to the name would reach another server's notification: the client
+                // closes it at its sender.
                 const pause = daemon.pauses.get(index_found orelse return);
                 pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
-                log.info("a server that has left the name answered about {s}", .{
+                log.info("an answer about {s} came from a client without the server's name", .{
                     pause.subject.process.name_slice(),
                 });
                 return;
@@ -262,6 +265,9 @@ pub fn DaemonType(
         /// ignored. One sent after the change and before poomd read it reached the server that
         /// has the name, and the reply to it is closed, as one that no pause waits for.
         fn server_change(daemon: *Daemon, owner_left: bool, now_ms: u64) void {
+            // A notification already shown is not closed: a close sent to the name reaches the
+            // new server. If the old server stays on the bus, its question stays on screen with
+            // buttons that do nothing, which issue #24 tracks.
             for (daemon.pauses.slice_mutable()) |*pause| {
                 // A reply sets the notification and ends the request together.
                 if (pause.request != 0) assert(pause.notification_id == 0);
@@ -583,17 +589,17 @@ pub fn DaemonType(
 
         fn pause_restore(daemon: *Daemon, subject: *const Process, notification_id: u32) void {
             assert(subject.identity.pid > 0);
-            // The notification belonged to the previous run, which can no longer act on it:
-            // close it even if the process exited while poomd was down. The ID is not checked:
-            // the file does not record which server issued it. A server that restarted while
-            // poomd was down numbers its notifications afresh, so the ID may name another
-            // application's, which this closes; while poomd runs, a server change saves the ID
-            // as 0. Left open, the question stays on screen for good, its buttons doing nothing.
-            if (notification_id != 0) effects.question_close(daemon.context, notification_id);
             // The file is poomd's own, but a stale or edited one must not take it past its filter,
             // which never admits poomd itself.
             if (!effects.process_admitted(daemon.context, subject.identity)) return;
             if (daemon.pause_find_identity(subject.identity) != null) return; // Listed twice.
+            // The notification belonged to the previous run, which can no longer act on it. The
+            // file does not record which server issued the ID: a server that restarted while
+            // poomd was down numbers its notifications afresh, so the ID may name another
+            // application's, which this closes. Only a process still admitted, which poomd acts
+            // on again, takes that risk: the question about one that exited stays on screen, if
+            // its server still runs, until dismissed. Issue #25 tracks recording the server.
+            if (notification_id != 0) effects.question_close(daemon.context, notification_id);
             if (policy.identities_contain(daemon.spared.slice(), subject.identity)) return;
             switch (effects.process_state(daemon.context, subject.identity)) {
                 .gone => {},

@@ -162,6 +162,20 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
     return .{ .valid = config };
 }
 
+/// Whether every character after the sign is a digit or an underscore, as parseInt requires.
+fn number_parse_digits(text: []const u8) bool {
+    assert(text.len > 0);
+    const digits = switch (text[0]) {
+        '-', '+' => text[1..],
+        else => text,
+    };
+    for (digits) |character| {
+        if (character == '_') continue;
+        if (!std.ascii.isDigit(character)) return false;
+    }
+    return true;
+}
+
 fn number_parse(
     comptime setting: Setting,
     text: []const u8,
@@ -175,6 +189,10 @@ fn number_parse(
         },
         error.Overflow => {
             assert(text.len > 0);
+            // parseInt stops at the digit that overflows, before it reads what follows.
+            if (!number_parse_digits(text)) {
+                return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
+            }
             const reason: Invalid.Reason = if (text[0] == '-') .below_minimum else .above_maximum;
             return .{ .invalid = invalid_of(setting.variable, text, reason) };
         },
@@ -263,6 +281,11 @@ test "parse: invalid values are refused, with the reason" {
         .{ .name = "POOMD_LOW_PERCENT", .value = "-0", .reason = .below_minimum },
         .{ .name = "POOMD_LOW_PERCENT", .value = "_15", .reason = .not_a_number },
         .{ .name = "POOMD_LOW_PERCENT", .value = "15%", .reason = .not_a_number },
+        // parseInt overflows before it reaches the character that makes these no number.
+        .{ .name = "POOMD_LOW_PERCENT", .value = "-15%", .reason = .not_a_number },
+        .{ .name = "POOMD_INTERVAL_MS", .value = "99999999999ms", .reason = .not_a_number },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "+99999999999", .reason = .above_maximum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "-1_5", .reason = .below_minimum },
         .{ .name = "POOMD_LOW_PERCENT", .value = "", .reason = .not_a_number },
         .{ .name = "POOMD_INTERVAL_MS", .value = "99", .reason = .below_minimum },
         .{ .name = "POOMD_INTERVAL_MS", .value = "10001", .reason = .above_maximum },

@@ -191,7 +191,7 @@ const Server = struct {
             &summary,
             &body,
         );
-        if (read <= 0) return read_error(read);
+        if (read <= 0) return method_read_error(read);
 
         server.notification_id_last += 1;
         const notification_id = server.notification_id_last;
@@ -216,7 +216,7 @@ const Server = struct {
     fn close(server: *Server, call: *Message) c_int {
         var notification_id: c_uint = 0;
         const read = sd_bus.sd_bus_message_read(call, "u", &notification_id);
-        if (read <= 0) return read_error(read);
+        if (read <= 0) return method_read_error(read);
         const count_before = server.schedule.count;
         if (notification_id > 0) server.schedule.presses_cancel(notification_id);
         assert(server.schedule.count <= count_before);
@@ -337,7 +337,7 @@ fn method_callback(
     return 0; // Not one it serves: sd-bus answers that the method is unknown.
 }
 
-fn read_error(read: c_int) c_int {
+fn method_read_error(read: c_int) c_int {
     assert(read <= 0);
     return if (read < 0) read else -@as(c_int, @backingInt(std.os.linux.E.INVAL));
 }

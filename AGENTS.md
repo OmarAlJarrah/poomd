@@ -106,9 +106,12 @@ Every change keeps these; each is there for a reason in the README.
 - **Fixed memory, locked.** No allocation at all. Every buffer is static, with a size checked at
   compile time. `mlockall` failing is a refusal to run, not a warning.
 - **Its own pace.** Bus callbacks record events in a bounded queue, and the tick applies them.
-  A callback acts on nothing: beyond its event, it keeps only the client's books, the slot of a
-  call answered and the owner of the server's name. Nothing in the loop blocks: notifications
-  are sent asynchronously.
+  A callback acts on nothing: beyond its event, it keeps only books, which the loop reads once
+  the callbacks are done. They are the client's: the slot of a call answered; the owner of the
+  server's name, with the last call sent before a server left it and whether the last answer about
+  the owner left it unknown; and a notification to close at a server that has left the name. And the
+  desktop's counts of the button presses it ignored. Nothing in the loop blocks: notifications are
+  sent asynchronously.
 - **Identity, not PID.** A process is its PID and start time. Signals go through a pidfd, after
   the start time is checked, so a reused PID is never signalled.
 - **Only the server answers.** poomd takes ActionInvoked and NotificationClosed only from the
@@ -116,10 +119,12 @@ Every change keeps these; each is there for a reason in the README.
   callback checks the sender, which the bus stamps on every message. The match rules alone do
   not: the bus delivers a signal sent to poomd alone whatever they say. Without the check, any
   client of the bus, a sandboxed one included, could press a button, or name another owner and
-  have every answer ignored.
+  have every answer ignored. The owner, too, comes from the bus alone, through GetNameOwner and
+  NameOwnerChanged, never from a server's reply: sd-bus matches a reply to its call by serial
+  alone, and dbus-daemon delivers replies nobody asked for, so any client could send one first.
 - **Names are input.** A process names itself, with any bytes. `process_scan.name_sanitize`
-  makes a name valid, printable UTF-8 where it is read, from /proc or from the state file, and
-  the notification's body escapes it as markup.
+  makes a name valid, printable UTF-8 that shows as something where it is read, from /proc or
+  from the state file, and the notification's body escapes it as markup.
 
 ## Style: TigerStyle
 
@@ -284,7 +289,9 @@ freezes until the kernel's OOM killer acts.
    leave the grower paused (state `T` in `/proc/PID/stat`), broadcast and sent to poomd alone
    with `--destination=`, poomd's unique name from `busctl --address=... list --unique`. So must
    a NameOwnerChanged that names another owner, sent to poomd alone before it asks: with `kill 0
-   3000`, the server's own press must still kill.
+   3000`, the server's own press must still kill. On dbus-daemon, so must method returns that
+   another client sends poomd with the serials of its calls, before a server that answers
+   nothing: a forged reply to Notify with an ID, then a press on that ID.
 8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.
 
