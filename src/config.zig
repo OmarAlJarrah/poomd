@@ -169,7 +169,7 @@ fn number_parse(
     // parseInt's grammar, which settings have always had: decimal digits, a sign before them and
     // underscores between them. A number too large for a u32 overflows, and so does every
     // negative one but -0, which the range then judges as 0.
-    const value = std.fmt.parseInt(u32, text, 10) catch |err| switch (err) {
+    const value = std.fmt.parseInt(u32, text, 10) catch |parse_error| switch (parse_error) {
         error.InvalidCharacter => {
             return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
         },
