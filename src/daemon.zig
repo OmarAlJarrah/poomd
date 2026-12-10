@@ -208,9 +208,16 @@ pub fn DaemonType(
             const notification_id = reply.notification_id orelse {
                 const pause = daemon.pauses.get(index_found orelse return);
                 pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
-                log.info("the notification server refused the question about {s}", .{
-                    pause.process.name_slice(),
-                });
+                // An error from another sender than the server is the bus's, for no server.
+                if (reply.from_owner) {
+                    log.info("the notification server refused the question about {s}", .{
+                        pause.process.name_slice(),
+                    });
+                } else {
+                    log.info("no notification server answered the question about {s}", .{
+                        pause.process.name_slice(),
+                    });
+                }
                 return;
             };
             assert(notification_id > 0);
