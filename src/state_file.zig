@@ -244,7 +244,7 @@ test "line_encode and line_decode: what is written reads back the same" {
         .{ .paused = .{ .process = process_test("Isolated Web Co"), .notification_id = 17 } },
         .{ .spared = .{ .process = process_test("Isolated Web Co") } },
     };
-    var buffer: [paused_line_length_max]u8 = undefined;
+    var buffer: [line_length_max]u8 = undefined;
     for (&records) |*record| {
         const line = line_encode(record, &buffer);
         try testing.expect(std.mem.endsWith(u8, line, "\n"));
@@ -323,7 +323,7 @@ test "line_encode: the longest lines fit, at the widest numbers" {
         .notification_id = std.math.maxInt(u32),
     } };
     const spared = Record{ .spared = .{ .process = process } };
-    var buffer: [paused_line_length_max]u8 = undefined;
+    var buffer: [line_length_max]u8 = undefined;
     try testing.expect(line_encode(&paused, &buffer).len <= paused_line_length_max);
     try testing.expect(line_encode(&spared, &buffer).len <= spared_line_length_max);
 }

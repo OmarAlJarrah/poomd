@@ -184,7 +184,7 @@ pub const GrowerSearch = struct {
     sizes_bytes_start: []const u64,
     /// Processes resumed by the user, skipped while below their marks.
     spared: []const Spared,
-    /// Processes already paused, quitting, or reported: never chosen.
+    /// Processes already paused: never chosen again while paused.
     excluded: []const Identity,
     growth_bytes_min: u64,
 };
