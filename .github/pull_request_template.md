@@ -1,6 +1,7 @@
 <!--
-The title is what lands on main: `type(scope): subject`, imperative, with no full stop, 72
-characters at most with the ` (#N)` that the squash appends. CONTRIBUTING.md has the rules.
+The title is what lands on main, or the subject of the branch's one commit when it has only one.
+Both take `type(scope): subject`, imperative, with no full stop, 72 characters at most with the
+` (#N)` that the squash appends. CONTRIBUTING.md has the rules.
 -->
 
 ## Summary
