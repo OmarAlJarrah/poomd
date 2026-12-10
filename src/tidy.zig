@@ -159,13 +159,20 @@ const Totals = struct {
         } else unreachable; // Each name takes one character at least.
     }
 
-    fn declaration_add(totals: *Totals, path: Path, line_number: u32, name: []const u8) !void {
+    fn declaration_add(
+        totals: *Totals,
+        path: Path,
+        line_number: u32,
+        name: []const u8,
+        exported: bool,
+    ) !void {
         assert(line_number > 0);
         assert(name.len > 0);
         try totals.declarations.append(totals.arena, .{
             .path = .{ .directory = path.directory, .name = try totals.arena.dupe(u8, path.name) },
             .line_number = line_number,
             .name = try totals.arena.dupe(u8, name),
+            .exported = exported,
         });
         try name_count(&totals.declarations_named, totals.arena, name);
     }
@@ -191,6 +198,8 @@ const Declaration = struct {
     path: Path,
     line_number: u32,
     name: []const u8,
+    /// Zig compiles an exported function whether or not code names it.
+    exported: bool,
 };
 
 /// The names a line says in code, one by one: before its comment, and outside string and
@@ -283,7 +292,10 @@ const Functions = struct {
         if (function_starts(trimmed)) {
             const name = function_name(trimmed);
             if (!function_name_valid(name)) path_report(path, line_number, .function_name, totals);
-            if (name.len > 0) try totals.declaration_add(path, line_number, name);
+            if (name.len > 0) {
+                const exported = function_exported(trimmed);
+                try totals.declaration_add(path, line_number, name, exported);
+            }
             if (function_ends_on_its_line(trimmed)) return;
             if (functions.count == functions_open_max) return error.FunctionsTooDeep;
             functions.open[functions.count] = .{
@@ -459,11 +471,13 @@ fn density_check(totals: *Totals) void {
 }
 
 /// Zig compiles only the functions that code reaches, so one that no code names is never even
-/// type-checked. A name counts in code alone, not in a comment or a literal. Names are matched
-/// across the tree: a name that two functions share passes when either is named, and a function
-/// named only by one that nothing calls passes until that one goes.
+/// type-checked. An exported function is compiled all the same, and exempt. A name counts in
+/// code alone, not in a comment or a literal. Names are matched across the tree: a name that two
+/// functions share passes when either is named, and a function named only by one that nothing
+/// calls passes until that one goes.
 fn function_called_check(totals: *Totals) void {
     for (totals.declarations.items) |declaration| {
+        if (declaration.exported) continue;
         const exempt = for (functions_called_unnamed) |name| {
             if (std.mem.eql(u8, name, declaration.name)) break true;
         } else false;
@@ -540,6 +554,15 @@ fn function_starts(trimmed: []const u8) bool {
     const starts = std.mem.startsWith(u8, rest, "fn ");
     if (starts) assert(std.mem.indexOf(u8, trimmed, "fn ") != null);
     return starts;
+}
+
+/// Whether a line that `function_starts` declares an exported function.
+fn function_exported(trimmed: []const u8) bool {
+    assert(function_starts(trimmed));
+    // Only qualifiers come before the first "fn ", so the name and parameters are not searched.
+    const qualifiers = trimmed[0 .. std.mem.indexOf(u8, trimmed, "fn ") orelse unreachable];
+    assert(qualifiers.len < trimmed.len);
+    return std.mem.indexOf(u8, qualifiers, "export ") != null;
 }
 
 /// A function's closing brace: alone, or with a comment after it.
@@ -742,6 +765,27 @@ test LineNames {
         for (names_expected) |name| try std.testing.expectEqualStrings(name, names.next().?);
         try std.testing.expectEqual(null, names.next());
     }
+}
+
+test function_called_check {
+    // Three functions that no other line names, each on a line of its own: the entry point and
+    // the exported function are compiled all the same, so only the third draws the finding.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var found = Findings.empty;
+    var totals = Totals.init(arena.allocator());
+    totals.findings = &found;
+    const text =
+        \\pub fn main() void {}
+        \\pub export fn exported() void {}
+        \\fn unnamed() void {}
+    ;
+    try text_check(.{ .directory = "", .name = "unnamed.zig" }, text, &totals);
+    function_called_check(&totals);
+    try std.testing.expectEqual(1, found.count);
+    const finding = Finding{ .line_number = 3, .rule = .function_called };
+    try std.testing.expectEqual(finding, found.list[0]);
 }
 
 test FileKind {
