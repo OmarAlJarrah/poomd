@@ -51,10 +51,54 @@ pub fn build(b: *std.Build) void {
     tidy_run.has_side_effects = true;
     test_step.dependOn(&tidy_run.step);
 
+    integration_add(b, target, optimize, test_step);
+
     const fmt = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
         .exclude_paths = &.{},
         .check = true,
     });
     test_step.dependOn(&fmt.step);
+}
+
+/// The integration tests' tools, a grower and a stand-in notification server: built by
+/// `zig build integration` into zig-out/bin, never installed with poomd, and compiled by
+/// `zig build test`, which runs their tests through main.zig's test block.
+fn integration_add(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    test_step: *std.Build.Step,
+) void {
+    const integration_step = b.step(
+        "integration",
+        "Build the integration tests' grower and stand-in notification server",
+    );
+    const Tool = struct { name: []const u8, root: []const u8, links_systemd: bool };
+    const tools = [_]Tool{
+        .{
+            .name = "integration-grower",
+            .root = "src/integration_grower.zig",
+            .links_systemd = false,
+        },
+        .{
+            .name = "integration-notifications",
+            .root = "src/integration_notifications.zig",
+            .links_systemd = true,
+        },
+    };
+    for (tools) |tool| {
+        const tool_module = b.createModule(.{
+            .root_source_file = b.path(tool.root),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = tool.links_systemd,
+        });
+        if (tool.links_systemd) {
+            tool_module.linkSystemLibrary("systemd", .{ .use_pkg_config = .no });
+        }
+        const tool_exe = b.addExecutable(.{ .name = tool.name, .root_module = tool_module });
+        integration_step.dependOn(&b.addInstallArtifact(tool_exe, .{}).step);
+        test_step.dependOn(&tool_exe.step);
+    }
 }
