@@ -35,6 +35,7 @@ Small blocks, each with one job and its own tests.
 | `src/question.zig` | The question's text, its buttons and the answers they give. |
 | `src/config.zig` | Settings, their defaults and ranges, read from the environment. |
 | `src/state_file.zig` | The state file's records, line format, atomic save and load. |
+| `src/status.zig` | Read-only `poomd status` output and exit codes. |
 | `src/event.zig` | What the bus callbacks record for the next tick. |
 | `src/log.zig` | One line on standard error, silent in tests. |
 | `src/integration_grower.zig` | The integration tests' grower, which refuses to run without a cap on its memory and swap. |
@@ -284,7 +285,10 @@ freezes until the kernel's OOM killer acts.
    leave the grower paused (state `T` in `/proc/PID/stat`). For watch-only mode, run with
    `POOMD_WATCH_ONLY=1` and verify the grower is reported once and grows to its cap without ever
    entering state `T`.
-8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
+8. For `poomd status`, run it during a paused-grower run (exit 0) and after stopping poomd
+   (exit 3 with the `kill -CONT PID` hint), and verify read-only operation with
+   `strace -f -e trace=mlockall,socket,connect,kill,pidfd_send_signal,openat,rename poomd status`.
+9. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.
 
 Check the locked memory after a change of buffers or libraries. `mlockall` compares the whole

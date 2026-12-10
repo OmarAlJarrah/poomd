@@ -228,7 +228,7 @@ pub fn DaemonType(
                             &restored_ids,
                         );
                     },
-                    .quitting, .spared => {},
+                    .daemon, .quitting, .spared => {},
                 }
             }
             for (records) |*record| {
@@ -238,13 +238,13 @@ pub fn DaemonType(
                         .deadline_ms = quitting.deadline_ms,
                         .now_ms = now_ms,
                     }),
-                    .paused, .spared => {},
+                    .daemon, .paused, .spared => {},
                 }
             }
             for (records) |*record| {
                 switch (record.*) {
                     .spared => |spared| daemon.spare_restore(&spared.process),
-                    .paused, .quitting => {},
+                    .daemon, .paused, .quitting => {},
                 }
             }
             daemon.state_dirty = true; // Drops what is gone from the file.
@@ -1419,7 +1419,7 @@ fn notification_id_seen(records: []const state_file.Record, notification_id: u32
     for (records) |*record| {
         switch (record.*) {
             .paused => |paused| if (paused.notification_id == notification_id) return true,
-            .quitting, .spared => {},
+            .daemon, .quitting, .spared => {},
         }
     }
     return false;

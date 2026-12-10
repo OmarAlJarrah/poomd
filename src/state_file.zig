@@ -1,10 +1,10 @@
 //! The state file: what is paused and what was spared, one record a line, so that a restart
 //! neither orphans a paused process nor pauses a spared one again.
 //!
-//! "paused PID START SIZE NOTIFICATION NAME" records a paused process, "quitting PID START SIZE
-//! DEADLINE_MS NAME" records a process in Quit's grace period, and "spared PID START SIZE NAME"
-//! records a process the user resumed, with its size at the resume. The name comes last because
-//! it may hold spaces.
+//! "daemon PID START MODE" records the running daemon (`act` or `watch`), "paused PID START SIZE
+//! NOTIFICATION NAME" records a paused process, "quitting PID START SIZE DEADLINE_MS NAME" records
+//! a process in Quit's grace period, and "spared PID START SIZE NAME" records a process the user
+//! resumed, with its size at the resume. The name comes last because it may hold spaces.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -17,7 +17,11 @@ const process_scan = @import("linux/process_scan.zig");
 const Process = process_scan.Process;
 const name_length_max = process_scan.name_length_max;
 
+pub const Mode = enum { act, watch };
+
 pub const Record = union(enum) {
+    /// The daemon that wrote this file, always first when present.
+    daemon: struct { identity: Identity, mode: Mode },
     paused: struct { process: Process, notification_id: u32 },
     /// A process sent SIGTERM and SIGCONT, tracked to its monotonic `deadline_ms`.
     quitting: struct { process: Process, deadline_ms: u64 },
@@ -25,17 +29,26 @@ pub const Record = union(enum) {
     spared: struct { process: Process },
 };
 
+pub const LoadStatus = enum { ok, missing, failed };
+
+pub const LoadResult = struct {
+    status: LoadStatus,
+    count: u32,
+    malformed: u32,
+};
+
 /// The most records a file holds.
 pub const records_max = 128;
 
 /// The longest line of each kind: the keyword, the numbers at their widest, the spaces between,
-/// the name, and the newline.
+/// the name or mode, and the newline.
+const daemon_line_length_max = "daemon".len + 10 + 20 + "watch".len + 4;
 const paused_line_length_max = "paused".len + 10 + 20 + 20 + 10 + name_length_max + 6;
 const quitting_line_length_max = "quitting".len + 10 + 20 + 20 + 20 + name_length_max + 6;
 const spared_line_length_max = "spared".len + 10 + 20 + 20 + name_length_max + 5;
 const line_length_max: u32 = @max(
-    paused_line_length_max,
-    @max(quitting_line_length_max, spared_line_length_max),
+    daemon_line_length_max,
+    @max(paused_line_length_max, @max(quitting_line_length_max, spared_line_length_max)),
 );
 const text_length_max = records_max * line_length_max;
 
@@ -60,50 +73,76 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     return true;
 }
 
-/// Reads the file's records into `records`; returns how many, 0 when there is no file or it
-/// cannot be read. Lines that do not parse are skipped: a person may have edited the file.
-pub fn load(path: [:0]const u8, records: []Record) u32 {
+/// Reads the file's records into `records` without logging, reporting whether the file was
+/// missing or unreadable and how many malformed lines were skipped.
+pub fn load_detailed(path: [:0]const u8, records: []Record) LoadResult {
     assert(records.len > 0);
     assert(records.len <= records_max);
 
     const text = switch (procfs.file_read_result(path, &text_buffer)) {
         .ok => |text| text,
+        .missing => return .{ .status = .missing, .count = 0, .malformed = 0 },
+        .failed => return .{ .status = .failed, .count = 0, .malformed = 0 },
+    };
+    const decoded = records_decode_counted(text, records);
+    return .{ .status = .ok, .count = decoded.count, .malformed = decoded.malformed };
+}
+
+/// Reads the file's records into `records`; returns how many, 0 when there is no file or it
+/// cannot be read. Lines that do not parse are skipped: a person may have edited the file.
+pub fn load(path: [:0]const u8, records: []Record) u32 {
+    const result = load_detailed(path, records);
+    switch (result.status) {
         .missing => return 0,
         .failed => {
             log.info("could not read {s}", .{path});
             return 0;
         },
-    };
-    return records_decode(text, path, records);
+        .ok => {
+            if (result.malformed > 0) {
+                log.info("ignored {d} malformed line(s) in {s}", .{ result.malformed, path });
+            }
+            return result.count;
+        },
+    }
 }
 
-fn records_decode(text: []const u8, path: []const u8, records: []Record) u32 {
+fn records_decode_counted(
+    text: []const u8,
+    records: []Record,
+) struct { count: u32, malformed: u32 } {
     assert(records.len > 0);
     assert(records.len <= records_max);
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     var count: u32 = 0;
+    var malformed: u32 = 0;
     for (0..text.len + 2) |_| {
         const line = lines.next() orelse break;
         if (line.len == 0) continue;
         const record = line_decode(line) orelse {
-            log.info("ignoring a malformed line in {s}", .{path});
+            malformed += 1;
             continue;
         };
-        if (count == records.len) {
-            log.info("ignoring extra records in {s}", .{path});
-            break;
-        }
+        if (count == records.len) continue;
         records[count] = record;
         count += 1;
     } else unreachable; // splitScalar yields at most text.len + 1 items before null.
     assert(count <= records.len);
-    return count;
+    return .{ .count = count, .malformed = malformed };
 }
 
 pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
     assert(buffer.len >= line_length_max);
     const line = switch (record.*) {
+        .daemon => |entry| line: {
+            assert(entry.identity.pid > 0);
+            break :line std.fmt.bufPrint(buffer, "daemon {d} {d} {s}\n", .{
+                entry.identity.pid,
+                entry.identity.start_ticks,
+                @tagName(entry.mode),
+            }) catch unreachable;
+        },
         .paused => |paused| line: {
             const process = &paused.process;
             assert(process.identity.pid > 0);
@@ -158,6 +197,10 @@ pub fn line_decode(line: []const u8) ?Record {
         .pid = pid,
         .start_ticks = number_parse(u64, fields.next()) orelse return null,
     };
+    if (std.mem.eql(u8, keyword, "daemon")) {
+        const mode = std.meta.stringToEnum(Mode, fields.rest()) orelse return null;
+        return .{ .daemon = .{ .identity = identity, .mode = mode } };
+    }
     if (std.mem.eql(u8, keyword, "spared")) {
         const size_bytes = number_parse(u64, fields.next()) orelse return null;
         const process = process_decode(identity, size_bytes, fields.rest()) orelse return null;
@@ -267,6 +310,8 @@ fn process_test(name: []const u8) Process {
 
 test "line_encode and line_decode: what is written reads back the same" {
     const records = [_]Record{
+        .{ .daemon = .{ .identity = .{ .pid = 42, .start_ticks = 999 }, .mode = .act } },
+        .{ .daemon = .{ .identity = .{ .pid = 43, .start_ticks = 1000 }, .mode = .watch } },
         .{ .paused = .{ .process = process_test("Isolated Web Co"), .notification_id = 17 } },
         .{ .quitting = .{ .process = process_test("Isolated Web Co"), .deadline_ms = 55_000 } },
         .{ .spared = .{ .process = process_test("Isolated Web Co") } },
@@ -277,6 +322,10 @@ test "line_encode and line_decode: what is written reads back the same" {
         try testing.expect(std.mem.endsWith(u8, line, "\n"));
         const decoded = line_decode(line[0 .. line.len - 1]).?;
         switch (record.*) {
+            .daemon => |entry| {
+                try testing.expectEqual(entry.identity, decoded.daemon.identity);
+                try testing.expectEqual(entry.mode, decoded.daemon.mode);
+            },
             .paused => |paused| {
                 const process = decoded.paused.process;
                 try testing.expectEqual(paused.process.identity, process.identity);
@@ -329,24 +378,29 @@ test "line_decode: malformed lines and legacy spared lines are refused" {
         "quitting 1 2 3",
         "quitting 1 2 3 4",
         "quitting 1 2 3 x name",
+        "daemon 1 2",
+        "daemon 0 2 act",
+        "daemon 1 2 other",
+        "daemon 1 2 act extra",
         "resumed 1 2",
     };
     for (malformed) |line| try testing.expectEqual(null, line_decode(line));
 }
 
-test "records_decode: empty, blank and malformed lines do not hide valid records" {
+test "records_decode_counted: empty, blank and malformed lines do not hide valid records" {
     // Empty and all-newline files decode to zero records without exhausting the line loop.
     var records: [4]Record = undefined;
-    try testing.expectEqual(0, records_decode("", "/test/poomd.state", &records));
-    try testing.expectEqual(0, records_decode("\n", "/test/poomd.state", &records));
-    try testing.expectEqual(0, records_decode("\n\n", "/test/poomd.state", &records));
+    try testing.expectEqual(0, records_decode_counted("", &records).count);
+    try testing.expectEqual(0, records_decode_counted("\n", &records).count);
+    try testing.expectEqual(0, records_decode_counted("\n\n", &records).count);
 
     // More blank and malformed lines than records_max, followed by a valid paused record: the
-    // record must still be read rather than cut off by the record limit.
+    // record must still be read and the malformed count reported.
     const blanks: [records_max + 2]u8 = @splat('\n');
-    const text = blanks ++ "garbage\n" ++ "paused 42 100 200 7 app\n";
-    const count = records_decode(text, "/test/poomd.state", &records);
-    try testing.expectEqual(1, count);
+    const text = blanks ++ "garbage\nbad line\n" ++ "paused 42 100 200 7 app\n";
+    const decoded = records_decode_counted(text, &records);
+    try testing.expectEqual(1, decoded.count);
+    try testing.expectEqual(2, decoded.malformed);
     try testing.expectEqual(42, records[0].paused.process.identity.pid);
     try testing.expectEqualStrings("app", records[0].paused.process.name_slice());
 }
@@ -355,6 +409,7 @@ test "line_encode: the longest lines fit, at the widest numbers" {
     var process = process_test("fifteen_letters");
     process.identity = .{ .pid = std.math.maxInt(i32), .start_ticks = std.math.maxInt(u64) };
     process.size_bytes = std.math.maxInt(u64);
+    const daemon = Record{ .daemon = .{ .identity = process.identity, .mode = .watch } };
     const paused = Record{ .paused = .{
         .process = process,
         .notification_id = std.math.maxInt(u32),
@@ -365,6 +420,7 @@ test "line_encode: the longest lines fit, at the widest numbers" {
     } };
     const spared = Record{ .spared = .{ .process = process } };
     var buffer: [line_length_max]u8 = undefined;
+    try testing.expect(line_encode(&daemon, &buffer).len <= daemon_line_length_max);
     try testing.expect(line_encode(&paused, &buffer).len <= paused_line_length_max);
     try testing.expect(line_encode(&quitting, &buffer).len <= quitting_line_length_max);
     try testing.expect(line_encode(&spared, &buffer).len <= spared_line_length_max);
