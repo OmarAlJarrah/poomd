@@ -2,7 +2,9 @@
 //! system monitor. CachyOS and Arch Linux with KDE Plasma come first, which shows in the
 //! system monitor's command, and in the monitor's name among the protected processes.
 //!
-//! The bus callbacks run inside a wait, and only record events, which the next tick applies.
+//! The bus callbacks run inside a wait, and record events, which the next tick applies. They
+//! act on nothing: they only keep the client's own books, the slot of a call answered and the
+//! owner of the server's name, so that the client can tell the next reply's server.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -162,7 +164,10 @@ pub const Desktop = struct {
             if (clock.monotonic_ms() >= deadline_ms) return .connected;
         }
         const now_ms = clock.monotonic_ms();
-        if (now_ms < deadline_ms) clock.sleep_ms(deadline_ms - now_ms);
+        if (now_ms < deadline_ms) {
+            const slept = clock.sleep_ms(deadline_ms - now_ms);
+            if (!slept) log.info("could not rest out the interval", .{});
+        }
         return .connected;
     }
 
@@ -294,21 +299,22 @@ pub const Desktop = struct {
         assert(desktop.events.count > 0);
     }
 
-    // The callbacks run inside sd_bus_process, during a wait: each only records what it saw.
+    // The callbacks run inside sd_bus_process, during a wait: each records what it saw, and
+    // keeps the client's books, but acts on nothing.
 
     fn notify_reply_callback(
         message: ?*notifications.Message,
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        const reply = notifications.reply_read(message orelse return 0) orelse return 0;
-        assert(reply.cookie > 0);
         assert(userdata != null);
         const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
-        desktop.client.pending_finish(reply.cookie);
+        const reply = desktop.client.reply_take(message) orelse return 0;
+        assert(reply.cookie > 0);
         event_record(userdata, .{ .notify_reply = .{
             .request = reply.cookie,
             .notification_id = reply.notification_id,
+            .from_owner = reply.from_owner,
         } });
         return 0;
     }
@@ -345,8 +351,14 @@ pub const Desktop = struct {
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        const has_owner = notifications.owner_read(message orelse return 0) orelse return 0;
-        event_record(userdata, if (has_owner) .server_started else .server_stopped);
+        assert(userdata != null);
+        const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
+        const change = notifications.owner_change_read(message orelse return 0);
+        desktop.client.owner_follow(change);
+        // Unread, the change counts as a server leaving: a question asked twice is the lesser
+        // harm than one that no server will answer.
+        const owner_left = if (change) |known| known.owner_left else true;
+        event_record(userdata, .{ .server_change = .{ .owner_left = owner_left } });
         return 0;
     }
 };

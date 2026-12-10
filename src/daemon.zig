@@ -13,6 +13,7 @@ const question = @import("question.zig");
 const Answer = question.Answer;
 const Config = @import("config.zig").Config;
 const Event = @import("event.zig").Event;
+const NotifyReply = @import("event.zig").NotifyReply;
 const log = @import("log.zig");
 const policy = @import("policy.zig");
 const process = @import("linux/process.zig");
@@ -124,12 +125,6 @@ pub fn DaemonType(
             }
         };
 
-        const Reply = struct {
-            request: u64,
-            notification_id: ?u32,
-            now_ms: u64,
-        };
-
         pub const records_max = limits.pauses_max + limits.spared_max;
 
         pub fn init(daemon: *Daemon, context: *Context, config: *const Config) void {
@@ -227,13 +222,7 @@ pub fn DaemonType(
 
         fn event_apply(daemon: *Daemon, event: *const Event, now_ms: u64) void {
             switch (event.*) {
-                .notify_reply => |reply| {
-                    daemon.reply_apply(.{
-                        .request = reply.request,
-                        .notification_id = reply.notification_id,
-                        .now_ms = now_ms,
-                    });
-                },
+                .notify_reply => |reply| daemon.notify_reply(&reply, now_ms),
                 .action => |action| {
                     const index = daemon.group_find_notification(action.notification_id) orelse
                         return;
@@ -254,53 +243,75 @@ pub fn DaemonType(
                     group.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
-                .server_started => daemon.server_reset(now_ms),
-                .server_stopped => {
-                    daemon.server_reset(now_ms + daemon.config.notification_repeat_ms);
-                },
+                .server_change => |change| daemon.server_change(change.owner_left, now_ms),
             }
         }
 
-        fn reply_apply(daemon: *Daemon, reply: Reply) void {
+        fn notify_reply(daemon: *Daemon, reply: *const NotifyReply, now_ms: u64) void {
             assert(reply.request > 0);
-            const index = daemon.group_find_request(reply.request) orelse {
-                // Answered, or emptied, while the question or rewrite was on its way.
-                const id = reply.notification_id orelse return;
-                effects.question_close(daemon.context, id);
+            const index_found = daemon.group_find_request(reply.request);
+            if (index_found) |index| {
+                const group = daemon.groups.get(index);
+                assert(group.request == reply.request);
+                group.request = 0;
+            }
+            const notification_id = reply.notification_id orelse {
+                const index = index_found orelse return;
+                log.info("the notification server refused the question about {s}", .{
+                    daemon.groups.get(index).name_slice(),
+                });
+                daemon.group_ask_later(index, now_ms);
+                return;
+            };
+            assert(notification_id > 0);
+            if (!reply.from_owner) {
+                // Shown by a server that has left the name, whose change came first and asked
+                // again: no button of it answers, and a close would reach another notification.
+                const index = index_found orelse return;
+                log.info("a server that has left the name answered about {s}", .{
+                    daemon.groups.get(index).name_slice(),
+                });
+                daemon.group_ask_later(index, now_ms);
+                return;
+            }
+            const index = index_found orelse {
+                // Answered, or emptied, while the question or rewrite was on its way; or sent as
+                // the name changed hands, so that it reached the server asked again since.
+                effects.question_close(daemon.context, notification_id);
                 return;
             };
             const group = daemon.groups.get(index);
-            assert(group.request == reply.request);
-            group.request = 0;
-            if (reply.notification_id) |id| {
-                assert(id > 0);
-                group.notification_id = id;
-                daemon.state_dirty = true;
-                log.info("asked about {d} {s} process(es) in notification {d}", .{
-                    group.members.count, group.name_slice(), id,
-                });
-            } else {
-                log.info("the notification server refused the question about {s}", .{
-                    group.name_slice(),
-                });
-                daemon.group_ask_later(index, reply.now_ms);
-            }
+            group.notification_id = notification_id;
+            daemon.state_dirty = true;
+            log.info("asked about {d} {s} process(es) in notification {d}", .{
+                group.members.count, group.name_slice(), notification_id,
+            });
         }
 
-        /// Clears on-screen notification state after the notification server starts or stops,
-        /// scheduling the next question at `ask_due_ms`.
-        fn server_reset(daemon: *Daemon, ask_due_ms: u64) void {
+        /// The notification server started, stopped or was replaced, so no notification of
+        /// poomd's is on screen: each group is asked about again at once.
+        ///
+        /// A question on its way went to the server that had the name when it was sent. When no
+        /// server had it, the bus holds the call, starts a server through D-Bus activation and
+        /// delivers the call to it: the question stays on its way, or it would show twice. When
+        /// a server left the name, the question went to that server, which may never answer
+        /// once replaced, and it is asked again: a reply from a server without the name is
+        /// ignored.
+        fn server_change(daemon: *Daemon, owner_left: bool, now_ms: u64) void {
             for (daemon.groups.slice_mutable()) |*group| {
-                if (group.notification_id != 0) daemon.state_dirty = true;
-                group.notification_id = 0;
-                group.request = 0;
-                group.text_stale = false;
-                group.asked_unstopped = false;
-                group.ask_due_ms = ask_due_ms;
-            }
-            for (daemon.groups.slice()) |*group| {
-                assert(group.notification_id == 0);
-                assert(group.request == 0);
+                if (group.notification_id != 0) {
+                    group.notification_id = 0;
+                    daemon.state_dirty = true;
+                }
+                if (owner_left) {
+                    group.request = 0;
+                    group.text_stale = false;
+                    group.asked_unstopped = false;
+                } else if (group.request == 0) {
+                    group.text_stale = false;
+                    group.asked_unstopped = false;
+                }
+                group.ask_due_ms = now_ms;
             }
         }
 
@@ -753,6 +764,8 @@ pub fn DaemonType(
         ) void {
             assert(subject.identity.pid > 0);
             assert(subject.name_length > 0);
+            // The file is poomd's own, but a stale or edited one must not take it past its filter,
+            // which never admits poomd itself.
             if (!effects.process_admitted(daemon.context, subject.identity)) return;
             if (daemon.member_find_identity(subject.identity)) return; // Listed twice.
             if (daemon.spared_find(subject.identity) != null) return;

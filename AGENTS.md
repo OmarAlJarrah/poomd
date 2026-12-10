@@ -105,8 +105,10 @@ Every change keeps these; each is there for a reason in the README.
 - **Act early.** It acts while RAM is still free and falling, before the desktop is swapped out.
 - **Fixed memory, locked.** No allocation at all. Every buffer is static, with a size checked at
   compile time. `mlockall` failing is a refusal to run, not a warning.
-- **Its own pace.** Bus callbacks only record events in a bounded queue; the tick applies them.
-  Nothing in the loop blocks: notifications are sent asynchronously.
+- **Its own pace.** Bus callbacks record events in a bounded queue, and the tick applies them.
+  A callback acts on nothing: beyond its event, it keeps only the client's books, the slot of a
+  call answered and the owner of the server's name. Nothing in the loop blocks: notifications
+  are sent asynchronously.
 - **Identity, not PID.** A process is its PID and start time. Signals go through a pidfd, after
   the start time is checked, so a reused PID is never signalled.
 - **Only the server answers.** The bus delivers ActionInvoked and NotificationClosed only from
