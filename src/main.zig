@@ -54,6 +54,8 @@ const Desktop = @import("desktop.zig").Desktop;
 const log = @import("log.zig");
 const notifications = @import("dbus/notifications.zig");
 const process = @import("linux/process.zig");
+const process_scan = @import("linux/process_scan.zig");
+const procfs = @import("linux/procfs.zig");
 const state_file = @import("state_file.zig");
 
 /// No segfault handler, and so none of the 256 KiB signal stack it runs on: poomd locks all of
@@ -144,10 +146,13 @@ comptime {
     }
     assert(Daemon.records_max <= state_file.records_max);
     assert(notifications.pending_max >= 2 * pauses_max);
-    // Static buffers stay well below LimitMEMLOCK=8M, leaving room for code, libc and libsystemd.
+    // Static buffers stay well below LimitMEMLOCK=8M, leaving room for code, libc and libsystemd:
+    // main's, and those of the files that keep their own, which
+    // `grep -n '^var ' src/*.zig src/*/*.zig` lists, up to each file's first test.
     const static_bytes = @sizeOf(Desktop) + @sizeOf(Daemon) + @sizeOf(@TypeOf(records)) +
         @sizeOf(@TypeOf(state_path_buffer)) + @sizeOf(@TypeOf(state_path_new_buffer)) +
-        @sizeOf(@TypeOf(state_path_unreadable_buffer));
+        @sizeOf(@TypeOf(state_path_unreadable_buffer)) + procfs.buffers_bytes +
+        process_scan.buffers_bytes + state_file.buffers_bytes;
     assert(static_bytes <= 1024 * 1024);
     // Startup waits at most five minutes for the notification server, timeouts included.
     const wait_ms_max = (server_attempts_max - 1) * server_attempt_interval_ms +

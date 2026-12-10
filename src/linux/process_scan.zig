@@ -46,6 +46,8 @@ const directory_reads_max = 4096;
 const cgroup_lines_max = 32;
 
 var directory_buffer: [32 * 1024]u8 align(8) = undefined;
+/// What this file's buffer takes, for main to hold poomd's static memory to its limit.
+pub const buffers_bytes = @sizeOf(@TypeOf(directory_buffer));
 
 comptime {
     assert(@sizeOf(Process) <= 48);

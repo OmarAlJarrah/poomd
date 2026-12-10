@@ -31,6 +31,8 @@ const line_length_max: u32 = @max(paused_line_length_max, spared_line_length_max
 const text_length_max = records_max * line_length_max;
 
 var text_buffer: [text_length_max + 1]u8 = undefined;
+/// What this file's buffer takes, for main to hold poomd's static memory to its limit.
+pub const buffers_bytes = @sizeOf(@TypeOf(text_buffer));
 
 /// Writes the records to a new file beside `path`, then renames it over `path`, so that a
 /// reader sees the old file or the new one, never a part of one.

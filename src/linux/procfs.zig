@@ -65,6 +65,8 @@ const path_length_max = "/proc/".len + 10 + "/cgroup".len + 1;
 
 var file_buffer: [8 * 1024]u8 = undefined;
 var path_buffer: [path_length_max]u8 = undefined;
+/// What this file's buffers take, for main to hold poomd's static memory to its limit.
+pub const buffers_bytes = @sizeOf(@TypeOf(file_buffer)) + @sizeOf(@TypeOf(path_buffer));
 
 comptime {
     assert(std.math.maxInt(linux.pid_t) == 2147483647); // 10 digits, as path_length_max assumes.
