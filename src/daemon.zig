@@ -13,6 +13,7 @@ const question = @import("question.zig");
 const Answer = question.Answer;
 const Config = @import("config.zig").Config;
 const Event = @import("event.zig").Event;
+const NotifyReply = @import("event.zig").NotifyReply;
 const log = @import("log.zig");
 const policy = @import("policy.zig");
 const process = @import("linux/process.zig");
@@ -179,35 +180,7 @@ pub fn DaemonType(
 
         fn event_apply(daemon: *Daemon, event: *const Event, now_ms: u64) void {
             switch (event.*) {
-                .notify_reply => |reply| {
-                    assert(reply.request > 0);
-                    const index = daemon.pause_find_request(reply.request) orelse {
-                        // Answered, or gone, while the question was on its way.
-                        const notification_id = reply.notification_id orelse return;
-                        effects.question_close(daemon.context, notification_id);
-                        return;
-                    };
-                    const pause = daemon.pauses.get(index);
-                    assert(pause.request == reply.request);
-                    pause.request = 0;
-                    if (reply.notification_id) |notification_id| {
-                        assert(notification_id > 0);
-                        pause.notification_id = notification_id;
-                        // Recorded, so that a restart closes the notification it can no longer
-                        // act on.
-                        daemon.state_dirty = true;
-                        log.info("asked about {s} (PID {d}) in notification {d}", .{
-                            pause.subject.process.name_slice(),
-                            pause.subject.process.identity.pid,
-                            notification_id,
-                        });
-                    } else {
-                        pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
-                        log.info("the notification server refused the question about {s}", .{
-                            pause.subject.process.name_slice(),
-                        });
-                    }
-                },
+                .notify_reply => |reply| daemon.notify_reply(&reply, now_ms),
                 .action => |action| {
                     const index = daemon.pause_find_notification(action.notification_id) orelse
                         return;
@@ -222,25 +195,75 @@ pub fn DaemonType(
                     pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
-                .server_started => daemon.server_reset(now_ms),
-                .server_stopped => {
-                    daemon.server_reset(now_ms + daemon.config.notification_repeat_ms);
-                },
+                .server_change => |change| daemon.server_change(change.owner_left, now_ms),
             }
         }
 
-        /// Clears on-screen notification state after the notification server starts or stops,
-        /// scheduling the next question at `ask_due_ms`.
-        fn server_reset(daemon: *Daemon, ask_due_ms: u64) void {
-            for (daemon.pauses.slice_mutable()) |*pause| {
-                if (pause.notification_id != 0) daemon.state_dirty = true;
-                pause.notification_id = 0;
+        fn notify_reply(daemon: *Daemon, reply: *const NotifyReply, now_ms: u64) void {
+            assert(reply.request > 0);
+            const index_found = daemon.pause_find_request(reply.request);
+            if (index_found) |index| {
+                const pause = daemon.pauses.get(index);
+                assert(pause.request == reply.request);
+                assert(pause.notification_id == 0); // A reply sets both together.
                 pause.request = 0;
-                pause.ask_due_ms = ask_due_ms;
             }
-            for (daemon.pauses.slice()) |*pause| {
-                assert(pause.notification_id == 0);
-                assert(pause.request == 0);
+            const notification_id = reply.notification_id orelse {
+                const pause = daemon.pauses.get(index_found orelse return);
+                pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                log.info("the notification server refused the question about {s}", .{
+                    pause.subject.process.name_slice(),
+                });
+                return;
+            };
+            assert(notification_id > 0);
+            if (!reply.from_owner) {
+                // Shown by a server that has left the name, whose change came first and asked
+                // again: no button of it answers, and a close would reach another notification.
+                const pause = daemon.pauses.get(index_found orelse return);
+                pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                log.info("a server that has left the name answered about {s}", .{
+                    pause.subject.process.name_slice(),
+                });
+                return;
+            }
+            const index = index_found orelse {
+                // Answered, or gone, while the question was on its way; or sent as the name
+                // changed hands, so that it reached the server asked again since.
+                effects.question_close(daemon.context, notification_id);
+                return;
+            };
+            const pause = daemon.pauses.get(index);
+            pause.notification_id = notification_id;
+            // Recorded, so that a restart closes the notification it can no longer act on.
+            daemon.state_dirty = true;
+            log.info("asked about {s} (PID {d}) in notification {d}", .{
+                pause.subject.process.name_slice(),
+                pause.subject.process.identity.pid,
+                notification_id,
+            });
+        }
+
+        /// The notification server started, stopped or was replaced, so no notification of
+        /// poomd's is on screen: each pause is asked about again at once.
+        ///
+        /// A question on its way went to the server that had the name when it was sent. When no
+        /// server had it, the bus holds the call, starts a server through D-Bus activation and
+        /// delivers the call to it: the question stays on its way, or it would show twice. When
+        /// a server left the name, the question went to that server, which may never answer
+        /// once replaced, and it is asked again: a reply from a server without the name is
+        /// ignored. One sent after the change and before poomd read it reached the server that
+        /// has the name, and the reply to it is closed, as one that no pause waits for.
+        fn server_change(daemon: *Daemon, owner_left: bool, now_ms: u64) void {
+            for (daemon.pauses.slice_mutable()) |*pause| {
+                // A reply sets the notification and ends the request together.
+                if (pause.request != 0) assert(pause.notification_id == 0);
+                if (pause.notification_id != 0) {
+                    pause.notification_id = 0;
+                    daemon.state_dirty = true;
+                }
+                if (owner_left) pause.request = 0;
+                pause.ask_due_ms = now_ms;
             }
         }
 
@@ -554,7 +577,11 @@ pub fn DaemonType(
         fn pause_restore(daemon: *Daemon, subject: *const Process, notification_id: u32) void {
             assert(subject.identity.pid > 0);
             // The notification belonged to the previous run, which can no longer act on it:
-            // close it even if the process exited while poomd was down.
+            // close it even if the process exited while poomd was down. The ID is not checked:
+            // the file does not record which server issued it. A server that restarted while
+            // poomd was down numbers its notifications afresh, so the ID may name another
+            // application's, which this closes; while poomd runs, a server change saves the ID
+            // as 0. Left open, the question stays on screen for good, its buttons doing nothing.
             if (notification_id != 0) effects.question_close(daemon.context, notification_id);
             // The file is poomd's own, but a stale or edited one must not take it past its filter,
             // which never admits poomd itself.

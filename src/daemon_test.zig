@@ -253,6 +253,25 @@ fn tick_with(daemon: *Daemon, event: Event, now_ms: u64) void {
     daemon.tick(&.{event}, now_ms);
 }
 
+/// The server that has the name answers question `request`: with a notification's ID, or with
+/// null for an error.
+fn reply_from_owner(request: u64, notification_id: ?u32) Event {
+    return .{ .notify_reply = .{
+        .request = request,
+        .notification_id = notification_id,
+        .from_owner = true,
+    } };
+}
+
+/// A server that has left the name answers question `request`, or the bus answers for it.
+fn reply_from_other(request: u64, notification_id: ?u32) Event {
+    return .{ .notify_reply = .{
+        .request = request,
+        .notification_id = notification_id,
+        .from_owner = false,
+    } };
+}
+
 test "a grower is paused, asked about, and killed on the answer" {
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
@@ -260,7 +279,7 @@ test "a grower is paused, asked about, and killed on the answer" {
 
     // The notification's ID goes into the state file, so that a restart can close it.
     daemon.state_dirty = false;
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
     try testing.expectEqual(7, daemon.pauses.get(0).notification_id);
     try testing.expect(daemon.state_dirty);
     tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1500);
@@ -274,7 +293,7 @@ test "resume spares the process: it is not paused again however it grows" {
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
 
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
     tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
     try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
     try testing.expectEqual(0, daemon.pauses.count);
@@ -291,7 +310,7 @@ test "a process resumed elsewhere is spared, and its notification closed" {
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
 
     simulation.get(100).state = .running; // Someone sent SIGCONT.
     daemon.tick(&.{}, 1500);
@@ -339,7 +358,7 @@ test "an answer whose signal fails keeps the process paused, and asks again late
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
 
     // Neither answer can be carried out: the process stays stopped, and stays poomd's to ask
     // about, its notification taken off the screen.
@@ -354,49 +373,116 @@ test "an answer whose signal fails keeps the process paused, and asks again late
     simulation.signals_fail = false;
     daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
     try testing.expectEqual(2, simulation.request_last);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 8 } }, 40_000);
+    tick_with(&daemon, reply_from_owner(2, 8), 40_000);
     tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .kill } }, 40_500);
     try testing.expectEqual(1, simulation.signaled_count(100, .kill));
     try testing.expectEqual(0, daemon.pauses.count);
 }
 
-test "after the notification server stops and restarts, the question is asked once on start" {
-    // Clearing an active notification marks the state file dirty; a subsequent server event when
-    // no notification ID is on screen does not rewrite the file needlessly.
+const server_stopped = Event{ .server_change = .{ .owner_left = true } };
+const server_started = Event{ .server_change = .{ .owner_left = false } };
+const server_replaced = Event{ .server_change = .{ .owner_left = true } };
+
+test "a server change takes the question off the screen, and asks it once more at once" {
+    // The server stops, then starts again through the call that asks once more, as D-Bus
+    // activation does: the reply to that call is the question on screen, not one to close.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
 
-    // Server stops: notification state clears without firing a Notify while no server runs.
     daemon.state_dirty = false;
-    tick_with(&daemon, .server_stopped, 1500);
-    try testing.expect(daemon.state_dirty);
-    try testing.expectEqual(1, simulation.request_last);
+    tick_with(&daemon, server_stopped, 1500);
+    try testing.expect(daemon.state_dirty); // Notification 7 is no longer recorded.
+    try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
-    try testing.expectEqual(0, daemon.pauses.get(0).request);
 
-    // Server comes back: asked again at once, once, without dirtying state again until replied.
+    // The server that the call started: the call stays on its way, and nothing is recorded.
     daemon.state_dirty = false;
-    tick_with(&daemon, .server_started, 2000);
+    tick_with(&daemon, server_started, 2000);
     try testing.expect(!daemon.state_dirty);
     try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(2, daemon.pauses.get(0).request);
-    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+
+    tick_with(&daemon, reply_from_owner(2, 8), 2500);
+    try testing.expectEqual(8, daemon.pauses.get(0).notification_id);
+    try testing.expect(!simulation.closed(8));
+    try testing.expectEqual(2, simulation.request_last);
 }
 
-test "a notification server that stops and stays down is retried after the repeat interval" {
-    // Without a follow-up server_started event, poomd retries once the repeat interval elapses so
-    // a D-Bus-activatable notification server can still be brought back.
+test "a question on its way when the server stops is asked again at once" {
+    // The server leaves with question 1 unanswered: it is asked again without waiting for the
+    // error that the bus answers it with, which then changes nothing.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
 
-    tick_with(&daemon, .server_stopped, 1500);
-    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms - 1);
+    tick_with(&daemon, server_stopped, 1000);
+    try testing.expectEqual(2, simulation.request_last);
+    tick_with(&daemon, reply_from_other(1, null), 1000);
+    try testing.expectEqual(2, daemon.pauses.get(0).request);
+
+    tick_with(&daemon, server_started, 3000);
+    tick_with(&daemon, reply_from_owner(2, 8), 3500);
+    try testing.expectEqual(8, daemon.pauses.get(0).notification_id);
+    try testing.expectEqual(2, simulation.request_last);
+}
+
+test "a replaced server's late answer is ignored, and the new server is asked" {
+    // A server replaces the one that question 1 went to, which stays on the bus and answers late
+    // with notification 6. The new server gives the second question the same ID: only its button
+    // answers, and the old server's 6 is neither recorded nor closed.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    tick_with(&daemon, server_replaced, 1000);
+    try testing.expectEqual(2, simulation.request_last);
+    tick_with(&daemon, reply_from_other(1, 6), 1500);
+    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+    try testing.expect(!simulation.closed(6));
+
+    tick_with(&daemon, reply_from_owner(2, 6), 2000);
+    try testing.expectEqual(6, daemon.pauses.get(0).notification_id);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 6, .answer = .kill } }, 2500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+}
+
+test "a question sent as the name changed hands is closed when the new server shows it" {
+    // Question 1 leaves after a server replaced the one that had the name, and before poomd
+    // reads the change, so it reaches the new server. The change asks question 2; the new
+    // server's reply to 1 is closed, and only 2 stays on screen.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    tick_with(&daemon, server_replaced, 1000);
+    try testing.expectEqual(2, simulation.request_last);
+    tick_with(&daemon, reply_from_owner(1, 8), 1500);
+    try testing.expect(simulation.closed(8));
+    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+
+    tick_with(&daemon, reply_from_owner(2, 9), 2000);
+    try testing.expectEqual(9, daemon.pauses.get(0).notification_id);
+    try testing.expect(!simulation.closed(9));
+    try testing.expectEqual(2, simulation.request_last);
+}
+
+test "an answer from a server without the name is neither recorded nor closed" {
+    // A reply that names a notification of another server than the name's owner, with no
+    // change of owner read before it: the question is asked again after the repeat interval,
+    // not at once, so that a wrong view of the owner cannot flood the screen.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    tick_with(&daemon, reply_from_other(1, 6), 1000);
+    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+    try testing.expectEqual(0, daemon.pauses.get(0).request);
+    try testing.expect(!simulation.closed(6));
+    daemon.tick(&.{}, 1000 + config_test.notification_repeat_ms - 1);
     try testing.expectEqual(1, simulation.request_last);
-    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    daemon.tick(&.{}, 1000 + config_test.notification_repeat_ms);
     try testing.expectEqual(2, simulation.request_last);
 }
 
@@ -404,7 +490,7 @@ test "a notification closed unanswered is asked again after the repeat interval"
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
 
     tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, 1500);
     daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms - 1);
@@ -421,7 +507,7 @@ test "a reply about a pause that ended closes its notification" {
     simulation.get(100).state = .gone; // Killed by someone else while the question was on its way.
     daemon.tick(&.{}, 1000);
     try testing.expectEqual(0, daemon.pauses.count);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1500);
+    tick_with(&daemon, reply_from_owner(1, 7), 1500);
     try testing.expect(simulation.closed(7));
 }
 
@@ -513,7 +599,7 @@ test "restore: a process listed both paused and spared is paused, and a kill ans
 
     simulation.available_set(20 * gib);
     daemon.tick(&.{}, 0);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 500);
+    tick_with(&daemon, reply_from_owner(1, 7), 500);
     tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1000);
     try testing.expectEqual(1, simulation.signaled_count(100, .kill));
     try testing.expectEqual(0, daemon.pauses.count);
@@ -732,7 +818,11 @@ test "a repeated question carries its own check's memory reading, or none when u
     try testing.expectEqual(available_low_bytes, first_available);
 
     const repeat_ms = config_test.notification_repeat_ms;
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(
+        &daemon,
+        .{ .notify_reply = .{ .request = 1, .notification_id = 7, .from_owner = true } },
+        1000,
+    );
     tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, 1000);
     simulation.available_set(10 * gib);
     daemon.tick(&.{}, 1000 + repeat_ms);
@@ -741,7 +831,11 @@ test "a repeated question carries its own check's memory reading, or none when u
     try testing.expectEqual(10 * gib, simulation.questions.get(1).memory.?.ram_bytes_available);
 
     const closed_at = 1000 + repeat_ms + 500;
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 8 } }, closed_at);
+    tick_with(
+        &daemon,
+        .{ .notify_reply = .{ .request = 2, .notification_id = 8, .from_owner = true } },
+        closed_at,
+    );
     tick_with(&daemon, .{ .closed = .{ .notification_id = 8 } }, closed_at);
     simulation.memory_unreadable = true;
     daemon.tick(&.{}, closed_at + repeat_ms);
