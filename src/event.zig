@@ -18,7 +18,8 @@ pub const NotifyReply = struct {
     request: u64,
     notification_id: ?u32,
     /// Whether it came from the server that has the name. Another server's notification can be
-    /// neither answered, since the bus delivers presses from the name's owner alone, nor closed,
-    /// since a close sent to the name reaches the owner.
+    /// neither answered, since poomd takes presses from the name's owner alone, nor closed by
+    /// the daemon, since a close sent to the name reaches the owner: the client closes it at
+    /// the server that showed it.
     from_owner: bool,
 };

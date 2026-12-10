@@ -166,6 +166,12 @@ pub const Desktop = struct {
             });
             desktop.presses_refused_count = 0;
         }
+        const unclosed = desktop.client.strangers_unclosed_take();
+        if (unclosed > 0) {
+            log.info("could not close {d} notifications from a server that left the name", .{
+                unclosed,
+            });
+        }
         for (0..wait_wakes_max) |_| {
             const now_ms = clock.monotonic_ms();
             const remaining_ms = if (now_ms < deadline_ms) deadline_ms - now_ms else 0;

@@ -222,7 +222,9 @@ pub fn DaemonType(
             assert(notification_id > 0);
             if (!reply.from_owner) {
                 // Shown by a server that has left the name, whose change came first and asked
-                // again: no button of it answers, and a close would reach another notification.
+                // again: no button of it answers, and a close sent to the name would reach
+                // another server's notification. The client closes it at the server that showed
+                // it.
                 const pause = daemon.pauses.get(index_found orelse return);
                 pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                 log.info("a server that has left the name answered about {s}", .{

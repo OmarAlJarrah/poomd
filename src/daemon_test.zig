@@ -419,7 +419,8 @@ test "a question on its way when the server stops is asked again at once" {
 test "a replaced server's late answer is ignored, and the new server is asked" {
     // A server replaces the one that question 1 went to, which stays on the bus and answers late
     // with notification 6. The new server gives the second question the same ID: only its button
-    // answers, and the old server's 6 is neither recorded nor closed.
+    // answers, and the old server's 6 is neither recorded nor closed at the name, where the new
+    // server's 6 is.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
@@ -456,7 +457,7 @@ test "a question sent as the name changed hands is closed when the new server sh
     try testing.expectEqual(2, simulation.request_last);
 }
 
-test "an answer from a server without the name is neither recorded nor closed" {
+test "an answer from a server without the name is neither recorded nor closed at the name" {
     // A reply that names a notification of another server than the name's owner, with no
     // change of owner read before it: the question is asked again after the repeat interval,
     // not at once, so that a wrong view of the owner cannot flood the screen.

@@ -6,7 +6,8 @@
 //!
 //! The client follows the name's owner, from the reply to `server_check` and then from the
 //! bus's NameOwnerChanged signals, so that a reply says whether the server that sent it still
-//! has the name.
+//! has the name. A notification that a server without the name showed can never be answered:
+//! the client closes it at that server, once the messages at hand are handled.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -44,8 +45,8 @@ pub const Reply = struct {
     request: u64,
     notification_id: ?u32,
     /// Whether the server that answered has the name now. Only that server's notifications can
-    /// be answered, since the bus delivers presses from the name alone, or closed by a call to
-    /// the name.
+    /// be answered, since the client takes presses from the name's owner alone, or closed by a
+    /// call to the name; the client closes another's at the server that showed it.
     from_owner: bool,
 };
 
@@ -112,10 +113,25 @@ const Pending = struct {
     slot: *sd_bus.Slot,
 };
 
+/// A notification that a server without the name showed, and that server's unique name, ended
+/// by a zero byte for sd-bus.
+const Stranger = struct {
+    notification_id: u32,
+    server_buffer: [owner_length_max + 1]u8,
+    server_length: u8,
+};
+
 pub const Client = struct {
     bus: *sd_bus.Bus,
     call_timeout_us: u64,
     pending: BoundedArrayType(Pending, pending_max),
+    /// The notifications to close at the servers without the name that showed them, as their
+    /// replies came. A reply moves its call from `pending` to here, and `notify_send` adds a
+    /// call only when this is empty, so that the two together never hold more than
+    /// `pending_max`.
+    strangers: BoundedArrayType(Stranger, pending_max),
+    /// The strangers' notifications that could not be closed since `strangers_unclosed_take`.
+    strangers_unclosed_count: u32,
     match_slots: [3]?*sd_bus.Slot,
     /// The number of the last Notify call sent, counted from 1: a call's request. Not sd-bus's
     /// cookie, which wraps after 2^32 messages to 2^31, so that it orders nothing.
@@ -146,6 +162,8 @@ pub const Client = struct {
             .bus = bus,
             .call_timeout_us = call_timeout_us,
             .pending = .empty,
+            .strangers = .empty,
+            .strangers_unclosed_count = 0,
             .match_slots = @splat(null),
             .request_last = 0,
             .owner_left_request_max = 0,
@@ -266,6 +284,8 @@ pub const Client = struct {
         userdata: ?*anyopaque,
         callback: Callback,
     ) ?u64 {
+        // Every pass over received messages ends by closing the strangers' notifications.
+        assert(client.strangers.count == 0);
         if (client.pending.full()) {
             if (!client.pending_evict()) return null;
         }
@@ -320,10 +340,14 @@ pub const Client = struct {
             assert(removed.request <= client.request_last);
             _ = sd_bus.sd_bus_slot_unref(removed.slot);
             const notification_id = if (message) |reply| reply_read(reply) else null;
+            const from_owner = client.reply_from_owner(removed.request, message);
+            if (!from_owner) {
+                if (notification_id) |id| client.reply_take_stranger_record(message.?, id);
+            }
             return .{
                 .request = removed.request,
                 .notification_id = notification_id,
-                .from_owner = client.reply_from_owner(removed.request, message),
+                .from_owner = from_owner,
             };
         }
         return null;
@@ -343,14 +367,60 @@ pub const Client = struct {
         return notification_id;
     }
 
-    /// Asks the server to close a notification, without waiting for its reply.
+    /// Records a notification that a server without the name showed, for `strangers_close`.
+    fn reply_take_stranger_record(client: *Client, reply: *Message, notification_id: u32) void {
+        assert(notification_id > 0);
+        // The reply took its call out of `pending`, which leaves room for it here.
+        assert(client.strangers.count + client.pending.count < pending_max);
+        const sender = sd_bus.sd_bus_message_get_sender(reply) orelse return;
+        const server = std.mem.span(sender);
+        if (server.len == 0) return;
+        if (server.len > owner_length_max) return;
+        var stranger = Stranger{
+            .notification_id = notification_id,
+            .server_buffer = undefined,
+            .server_length = @intCast(server.len),
+        };
+        @memcpy(stranger.server_buffer[0..server.len], server);
+        stranger.server_buffer[server.len] = 0;
+        client.strangers.push(stranger);
+    }
+
+    /// Closes each notification in `strangers` at the server that showed it, without waiting,
+    /// and forgets them all: one that cannot be closed now never can be, and is counted.
+    fn strangers_close(client: *Client) void {
+        for (client.strangers.slice()) |*stranger| {
+            const length = stranger.server_length;
+            assert(length > 0);
+            const server = stranger.server_buffer[0..length :0];
+            if (!client.close_send_to(server, stranger.notification_id)) {
+                client.strangers_unclosed_count +|= 1;
+            }
+        }
+        client.strangers.clear();
+        assert(client.strangers.count == 0);
+    }
+
+    /// The count of strangers' notifications that could not be closed since the last call.
+    pub fn strangers_unclosed_take(client: *Client) u32 {
+        const unclosed = client.strangers_unclosed_count;
+        client.strangers_unclosed_count = 0;
+        return unclosed;
+    }
+
+    /// Asks the server that has the name to close a notification, without waiting for its reply.
     pub fn close_send(client: *const Client, notification_id: u32) bool {
+        return client.close_send_to(destination, notification_id);
+    }
+
+    fn close_send_to(client: *const Client, server: [:0]const u8, notification_id: u32) bool {
+        assert(server.len > 0);
         assert(notification_id > 0);
         var message_new: ?*Message = null;
         const created = sd_bus.sd_bus_message_new_method_call(
             client.bus,
             &message_new,
-            destination,
+            server.ptr,
             object_path,
             interface,
             "CloseNotification",
@@ -406,14 +476,16 @@ pub const Client = struct {
     }
 
     /// Handles the messages already received, at most `messages_max`, without waiting for more.
+    /// The callbacks only record the strangers' notifications, which it then closes.
     pub fn received_process(client: *Client, messages_max: u32) Wait {
         assert(messages_max > 0);
-        for (0..messages_max) |_| {
+        const received: Wait = for (0..messages_max) |_| {
             const processed = sd_bus.sd_bus_process(client.bus, null);
-            if (processed < 0) return .disconnected;
-            if (processed == 0) return .connected;
-        }
-        return .connected;
+            if (processed < 0) break .disconnected;
+            if (processed == 0) break .connected;
+        } else .connected;
+        client.strangers_close();
+        return received;
     }
 
     /// After a failed wait, which may be interrupted: whether the bus is ready, or closing/gone.
