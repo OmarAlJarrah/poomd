@@ -28,6 +28,8 @@ pub const Config = struct {
     cgroup_required: []const u8,
     /// For tests: answer every pause this way instead of asking.
     answer_automatic: ?Answer,
+    /// Report what would be paused; pause nothing new.
+    watch_only: bool,
 };
 
 pub const ParseOptions = struct {
@@ -50,6 +52,17 @@ pub const default = Config{
     .notification_repeat_ms = 30 * std.time.ms_per_s,
     .cgroup_required = "",
     .answer_automatic = null,
+    .watch_only = false,
+};
+
+/// A setting that is 0 or 1, beside the numbers' table, walked at compile time as it is.
+const Flag = struct {
+    variable: [:0]const u8,
+    field: []const u8,
+};
+
+const flags = [_]Flag{
+    .{ .variable = "POOMD_WATCH_ONLY", .field = "watch_only" },
 };
 
 /// A number read from the environment into a field of `Config`.
@@ -88,6 +101,7 @@ pub const Invalid = struct {
         needs_only_cgroup,
         not_quit_or_resume,
         test_build_only,
+        not_zero_or_one,
 
         pub fn text(reason: Reason) []const u8 {
             return switch (reason) {
@@ -98,6 +112,7 @@ pub const Invalid = struct {
                 .needs_only_cgroup => "only allowed with POOMD_ONLY_CGROUP",
                 .not_quit_or_resume => "neither quit nor resume",
                 .test_build_only => "only read by a build for tests, with -Dtest-switches",
+                .not_zero_or_one => "neither 0 nor 1",
             };
         }
     };
@@ -117,6 +132,10 @@ comptime {
         assert(@field(default, setting.field) >= setting.value_min);
         assert(@field(default, setting.field) <= setting.value_max);
     }
+    for (flags) |flag| {
+        assert(@FieldType(Config, flag.field) == bool);
+        assert(!@field(default, flag.field));
+    }
     assert(default.growth_bytes_min < default.fall_bytes_min);
     assert(default.available_percent_low * 2 < 100);
     assert(default.interval_ms < default.notification_repeat_ms);
@@ -130,6 +149,14 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
     inline for (settings) |setting| {
         if (environment.get(setting.variable)) |text| {
             @field(config, setting.field) = switch (number_parse(setting, text)) {
+                .valid => |value| value,
+                .invalid => |invalid| return .{ .invalid = invalid },
+            };
+        }
+    }
+    inline for (flags) |flag| {
+        if (environment.get(flag.variable)) |text| {
+            @field(config, flag.field) = switch (flag_parse(flag, text)) {
                 .valid => |value| value,
                 .invalid => |invalid| return .{ .invalid = invalid },
             };
@@ -189,6 +216,15 @@ fn number_parse(
     return .{ .valid = value };
 }
 
+fn flag_parse(
+    comptime flag: Flag,
+    text: []const u8,
+) union(enum) { valid: bool, invalid: Invalid } {
+    if (std.mem.eql(u8, text, "0")) return .{ .valid = false };
+    if (std.mem.eql(u8, text, "1")) return .{ .valid = true };
+    return .{ .invalid = invalid_of(flag.variable, text, .not_zero_or_one) };
+}
+
 /// Only the answers that act without the user: opening the monitor needs someone to look at it.
 fn answer_automatic_parse(text: []const u8) ?Answer {
     const answer = std.meta.stringToEnum(Answer, text) orelse return null;
@@ -233,13 +269,20 @@ test "parse: valid values are taken" {
     const result = parse(EnvironmentTest{ .variables = &.{
         .{ .name = "POOMD_LOW_PERCENT", .value = "99" },
         .{ .name = "POOMD_INTERVAL_MS", .value = "200" },
+        .{ .name = "POOMD_WATCH_ONLY", .value = "1" },
         .{ .name = "POOMD_ONLY_CGROUP", .value = "probe" },
         .{ .name = "POOMD_TEST_ANSWER", .value = "resume" },
     } }, .{ .test_switches = true });
     try std.testing.expectEqual(99, result.valid.available_percent_low);
     try std.testing.expectEqual(200, result.valid.interval_ms);
+    try std.testing.expect(result.valid.watch_only);
     try std.testing.expectEqualStrings("probe", result.valid.cgroup_required);
     try std.testing.expectEqual(.@"resume", result.valid.answer_automatic.?);
+
+    const watch_off = parse(EnvironmentTest{ .variables = &.{
+        .{ .name = "POOMD_WATCH_ONLY", .value = "0" },
+    } }, .{ .test_switches = false });
+    try std.testing.expect(!watch_off.valid.watch_only);
 }
 
 test "parse: invalid values are refused, with the reason" {
@@ -254,6 +297,10 @@ test "parse: invalid values are refused, with the reason" {
         .{ .name = "POOMD_INTERVAL_MS", .value = "99", .reason = .below_minimum },
         .{ .name = "POOMD_INTERVAL_MS", .value = "10001", .reason = .above_maximum },
         .{ .name = "POOMD_INTERVAL_MS", .value = "99999999999", .reason = .above_maximum },
+        .{ .name = "POOMD_WATCH_ONLY", .value = "", .reason = .not_zero_or_one },
+        .{ .name = "POOMD_WATCH_ONLY", .value = "yes", .reason = .not_zero_or_one },
+        .{ .name = "POOMD_WATCH_ONLY", .value = "2", .reason = .not_zero_or_one },
+        .{ .name = "POOMD_WATCH_ONLY", .value = "01", .reason = .not_zero_or_one },
         .{ .name = "POOMD_ONLY_CGROUP", .value = "", .reason = .empty },
         .{ .name = "POOMD_TEST_ANSWER", .value = "quit", .reason = .needs_only_cgroup },
     };

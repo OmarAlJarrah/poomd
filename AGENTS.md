@@ -281,7 +281,9 @@ freezes until the kernel's OOM killer acts.
    Verify the server logs a follow-up Notify without actions after the press and close. With
    `none 0 0`, a client that does not own the name, `busctl --address=... emit
    /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us 1 quit`, must
-   leave the grower paused (state `T` in `/proc/PID/stat`).
+   leave the grower paused (state `T` in `/proc/PID/stat`). For watch-only mode, run with
+   `POOMD_WATCH_ONLY=1` and verify the grower is reported once and grows to its cap without ever
+   entering state `T`.
 8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.
 

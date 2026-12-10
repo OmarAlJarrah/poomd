@@ -80,6 +80,31 @@ pub const Spared = struct {
     size_bytes_resumed: u64,
 };
 
+/// A process already reported in watch-only mode during the current episode, with its size at
+/// the report so later growth can be given back before memory is assessed.
+pub const Reported = struct {
+    identity: Identity,
+    size_bytes_reported: u64,
+};
+
+/// What the reported processes took since their report, which watch-only mode gives back to
+/// RAM available and to the free bytes before assessing. Processes gone count nothing.
+pub fn reported_growth_bytes(options: struct {
+    reported: []const Reported,
+    processes: []const Process,
+}) u64 {
+    assert(processes_sorted(options.processes));
+    var total: u64 = 0;
+    for (options.reported) |*entry| {
+        assert(entry.identity.pid > 0);
+        const current = process_find(options.processes, entry.identity) orelse continue;
+        if (current.size_bytes > entry.size_bytes_reported) {
+            total +|= current.size_bytes - entry.size_bytes_reported;
+        }
+    }
+    return total;
+}
+
 /// How long Quit waits for a process to exit after SIGTERM before sending SIGKILL.
 pub const quit_grace_ms = 5 * std.time.ms_per_s;
 /// How long after a quitting process's deadline a restart still honours the user's Quit answer.
@@ -142,26 +167,29 @@ pub fn available_project(options: struct {
 }
 
 pub fn memory_assess(options: struct {
-    memory: procfs.Memory,
+    ram_bytes_total: u64,
+    /// RAM available now (with reported growth given back in watch-only mode, capped at total).
+    available_bytes: u64,
     /// RAM available at the next check: `available_project`'s.
     available_bytes_next: u64,
+    /// RAM available plus swap free (with reported growth given back in watch-only mode).
+    free_bytes: u64,
     /// The most RAM available plus swap free since the window started; null without one.
     free_bytes_peak: ?u64,
     available_percent_low: u32,
     fall_bytes_min: u64,
 }) Assessment {
-    const memory = options.memory;
-    assert(memory.ram_bytes_total > 0);
-    assert(memory.ram_bytes_available <= memory.ram_bytes_total);
-    assert(options.available_bytes_next <= memory.ram_bytes_available);
+    assert(options.ram_bytes_total > 0);
+    assert(options.available_bytes <= options.ram_bytes_total);
+    assert(options.available_bytes_next <= options.available_bytes);
     assert(options.available_percent_low > 0);
     assert(options.available_percent_low < 100);
 
     // Wide, since the numbers are the kernel's: up to 198 times total RAM. The next check's
     // available RAM is the lower: it equals now's when memory does not fall.
     const available_scaled = @as(u128, options.available_bytes_next) * 100;
-    const threshold_scaled = @as(u128, memory.ram_bytes_total) * options.available_percent_low;
-    const free_bytes = memory.free_bytes();
+    const threshold_scaled = @as(u128, options.ram_bytes_total) * options.available_percent_low;
+    const free_bytes = options.free_bytes;
     const free_bytes_fallen = if (options.free_bytes_peak) |peak|
         peak >= free_bytes and peak - free_bytes >= options.fall_bytes_min
     else
@@ -212,7 +240,7 @@ pub const GrowerSearch = struct {
     sizes_bytes_start: []const u64,
     /// Processes resumed by the user, skipped while below their marks.
     spared: []const Spared,
-    /// Processes already paused or quitting: never chosen.
+    /// Processes already paused, quitting, or reported: never chosen.
     excluded: []const Identity,
     growth_bytes_min: u64,
 };
@@ -242,7 +270,7 @@ pub fn growers_find(search: GrowerSearch, growers: []u32) u32 {
 }
 
 /// The process that grew the most since the window started, by at least `growth_bytes_min`,
-/// among those not `chosen` already, spared or paused.
+/// among those not `chosen` already, spared below their marks, or excluded.
 fn grower_biggest(search: GrowerSearch, chosen: []const u32, growth_bytes_min: u64) ?u32 {
     assert(growth_bytes_min > 0);
     var grower: ?u32 = null;
@@ -329,6 +357,27 @@ pub fn identities_contain(identities: []const Identity, identity: Identity) bool
         if (candidate.eql(identity)) return true;
     }
     return false;
+}
+
+/// Binary search for `identity` in `processes` sorted by PID; null if absent or PID was reused.
+fn process_find(processes: []const Process, identity: Identity) ?*const Process {
+    assert(identity.pid > 0);
+    var low: usize = 0;
+    var high: usize = processes.len;
+    for (0..64) |_| {
+        if (low >= high) return null;
+        const middle = low + (high - low) / 2;
+        const candidate = &processes[middle];
+        if (candidate.identity.pid < identity.pid) {
+            low = middle + 1;
+        } else if (candidate.identity.pid > identity.pid) {
+            high = middle;
+        } else {
+            if (candidate.identity.eql(identity)) return candidate;
+            return null;
+        }
+    }
+    unreachable;
 }
 
 const testing = std.testing;
@@ -740,10 +789,56 @@ test memory_assess {
 
 fn assess_test(memory: procfs.Memory, available_bytes_next: u64, free_bytes_peak: ?u64) Assessment {
     return memory_assess(.{
-        .memory = memory,
+        .ram_bytes_total = memory.ram_bytes_total,
+        .available_bytes = memory.ram_bytes_available,
         .available_bytes_next = available_bytes_next,
+        .free_bytes = memory.free_bytes(),
         .free_bytes_peak = free_bytes_peak,
         .available_percent_low = 15,
         .fall_bytes_min = 64 * mib,
     });
+}
+
+test reported_growth_bytes {
+    // Sums positive growth of live reported processes; skips shrunk, gone, and reused PIDs, and
+    // saturates on u64 overflow.
+    const processes = [_]Process{
+        process_test(10, 100, 3 * gib), // Grew by 1 GiB.
+        process_test(20, 200, 500 * mib), // Shrunk from 1 GiB.
+        process_test(30, 999, 5 * gib), // Reused PID (start_ticks 999 != 300).
+        process_test(40, 400, 2 * gib + 256 * mib), // Grew by 256 MiB.
+    };
+    const reported = [_]Reported{
+        .{ .identity = .{ .pid = 10, .start_ticks = 100 }, .size_bytes_reported = 2 * gib },
+        .{ .identity = .{ .pid = 20, .start_ticks = 200 }, .size_bytes_reported = 1 * gib },
+        .{ .identity = .{ .pid = 30, .start_ticks = 300 }, .size_bytes_reported = 1 * gib },
+        .{ .identity = .{ .pid = 40, .start_ticks = 400 }, .size_bytes_reported = 2 * gib },
+        .{ .identity = .{ .pid = 50, .start_ticks = 500 }, .size_bytes_reported = 1 * gib },
+    };
+    try testing.expectEqual(
+        1 * gib + 256 * mib,
+        reported_growth_bytes(.{ .reported = &reported, .processes = &processes }),
+    );
+    try testing.expectEqual(
+        0,
+        reported_growth_bytes(.{ .reported = &.{}, .processes = &processes }),
+    );
+    try testing.expectEqual(
+        0,
+        reported_growth_bytes(.{ .reported = &reported, .processes = &.{} }),
+    );
+
+    // Saturates cleanly when two reported growths exceed u64 max.
+    const huge_procs = [_]Process{
+        process_test(1, 1, std.math.maxInt(u64) - 10),
+        process_test(2, 2, std.math.maxInt(u64) - 10),
+    };
+    const huge_reported = [_]Reported{
+        .{ .identity = .{ .pid = 1, .start_ticks = 1 }, .size_bytes_reported = 0 },
+        .{ .identity = .{ .pid = 2, .start_ticks = 2 }, .size_bytes_reported = 0 },
+    };
+    try testing.expectEqual(
+        std.math.maxInt(u64),
+        reported_growth_bytes(.{ .reported = &huge_reported, .processes = &huge_procs }),
+    );
 }

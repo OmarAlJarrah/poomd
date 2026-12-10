@@ -88,7 +88,8 @@ pub const Change = struct {
     after: u32,
 };
 
-/// An informational notification with no buttons, sent after an answer takes effect.
+/// An informational notification with no buttons, sent after an answer takes effect or when
+/// watch-only mode reports what it would have paused.
 pub const Note = union(enum) {
     ended: struct {
         name: []const u8,
@@ -100,12 +101,17 @@ pub const Note = union(enum) {
         count: u32,
         mark_bytes_min: u64,
     },
+    watched: struct {
+        subjects: []const Subject,
+        descriptions: []const Description,
+        memory: ?procfs.Memory,
+    },
 };
 
 pub const NoteBuffers = struct {
     summary: [note_summary_length_max + 1]u8,
     body: [note_body_length_max + 1]u8,
-    escaped: [name_escaped_length_max]u8,
+    escaped: [escaped_length_max]u8,
 };
 
 /// The summary is plain text. The body is markup to a server that says "body-markup", as
@@ -189,6 +195,9 @@ const note_ended_single_growing_summary = "{s} was killed while growing";
 const note_ended_group_summary = "{d} {s} processes ended";
 const note_resumed_single_summary = "Resumed {s}";
 const note_resumed_group_summary = "Resumed {d} {s} processes";
+const note_watched_single_summary = "poomd would have paused {s}";
+const note_watched_group_summary = "poomd would have paused {d} {s} processes";
+const note_watched_closing = "\nWatch-only mode: nothing was paused.";
 
 const note_ended_single_quit_body = "{s} quit.";
 const note_ended_single_late_body = "{s} did not quit within 5 s and was killed.";
@@ -204,11 +213,16 @@ const note_resumed_single_body = "Resumed {s}. poomd asks again if it grows past
 const note_resumed_group_body =
     "Resumed {d} {s} processes. poomd asks again if one grows past {s}.";
 
+const note_watched_summary_max: usize = note_watched_group_summary.len - "{d}{s}".len +
+    count_digits_max + name_length_max;
 const note_summary_length_max: usize = @max(
-    note_ended_single_growing_summary.len - "{s}".len + name_length_max,
+    note_watched_summary_max,
     @max(
-        note_ended_group_summary.len - "{d}{s}".len + count_digits_max + name_length_max,
-        note_resumed_group_summary.len - "{d}{s}".len + count_digits_max + name_length_max,
+        note_ended_single_growing_summary.len - "{s}".len + name_length_max,
+        @max(
+            note_ended_group_summary.len - "{d}{s}".len + count_digits_max + name_length_max,
+            note_resumed_group_summary.len - "{d}{s}".len + count_digits_max + name_length_max,
+        ),
     ),
 );
 const note_ram_change_length_max: usize = note_ram_change_format.len - "{d}{d}".len +
@@ -223,9 +237,12 @@ const note_ended_group_body_max: usize = note_ended_group_prefix.len - "{d}{s}".
     note_ram_change_length_max;
 const note_resumed_body_max: usize = note_resumed_group_body.len - "{d}{s}{s}".len +
     count_digits_max + name_escaped_length_max + size_length_max;
+const note_watched_body_max: usize = members_max * line_member_length_max + (members_max - 1) +
+    line_directory_length_max + line_application_length_max + line_memory_length_max +
+    note_watched_closing.len;
 const note_body_length_max: usize = @max(
-    note_ended_single_body_max,
-    @max(note_ended_group_body_max, note_resumed_body_max),
+    note_watched_body_max,
+    @max(note_ended_single_body_max, @max(note_ended_group_body_max, note_resumed_body_max)),
 );
 
 comptime {
@@ -240,6 +257,7 @@ comptime {
     assert(note_ended_single_growing_summary.len >= note_ended_single_late_summary.len);
     assert(note_ended_single_late_summary.len >= note_ended_single_quit_summary.len);
     assert(note_resumed_group_summary.len >= note_resumed_single_summary.len);
+    assert(note_watched_group_summary.len >= note_watched_single_summary.len);
     assert(note_ended_single_growing_body.len >= note_ended_single_late_body.len);
     assert(note_ended_single_late_body.len >= note_ended_single_quit_body.len);
     assert(note_clause_late_many.len - "{d}".len + count_digits_max >= note_clause_late_one.len);
@@ -447,6 +465,12 @@ pub fn note_write(note: *const Note, buffers: *NoteBuffers) Text {
             resumed.mark_bytes_min,
             buffers,
         ),
+        .watched => |watched| note_watched_write(
+            watched.subjects,
+            watched.descriptions,
+            watched.memory,
+            buffers,
+        ),
     };
     assert(text.summary.len > 0);
     assert(text.body.len > 0);
@@ -650,6 +674,66 @@ fn note_resumed_write(
         0,
     ) catch unreachable;
     return .{ .summary = summary, .body = body };
+}
+
+fn note_watched_write(
+    subjects: []const Subject,
+    descriptions: []const Description,
+    memory: ?procfs.Memory,
+    buffers: *NoteBuffers,
+) Text {
+    assert(subjects.len > 0);
+    assert(subjects.len <= members_max);
+    assert(descriptions.len == subjects.len);
+    const name = subjects[0].process.name_slice();
+    assert(name.len > 0);
+    for (subjects, descriptions) |*subject, *description| {
+        assert(subject.process.identity.pid > 0);
+        assert(std.mem.eql(u8, subject.process.name_slice(), name));
+        assert(subject.growth != null);
+        // Running processes are never read via /proc/PID/cmdline in watch-only mode.
+        assert(description.command.len == 0);
+        assert(description.directory.len <= directory_length_max);
+        assert(description.application.len <= application_length_max);
+    }
+
+    const summary = if (subjects.len == 1)
+        std.mem.printSentinel(
+            &buffers.summary,
+            note_watched_single_summary,
+            .{name},
+            0,
+        ) catch unreachable
+    else
+        std.mem.printSentinel(
+            &buffers.summary,
+            note_watched_group_summary,
+            .{ subjects.len, name },
+            0,
+        ) catch unreachable;
+
+    const name_escaped = markup_escape(name, &buffers.escaped);
+    var length: usize = 0;
+    for (subjects, 0..) |*subject, index| {
+        if (index > 0) {
+            buffers.body[length] = '\n';
+            length += 1;
+        }
+        length += member_line_write(subject, name_escaped, buffers.body[length..]).len;
+    }
+    length += description_lines_write(descriptions, &buffers.escaped, buffers.body[length..]);
+    if (memory) |reading| {
+        var available_buffer: [size_length_max]u8 = undefined;
+        const available = size_format(reading.ram_bytes_available, &available_buffer);
+        const line = std.fmt.bufPrint(buffers.body[length..], line_memory_format, .{
+            available_percent(reading), available,
+        }) catch unreachable;
+        length += line.len;
+    }
+    length += slice_append(buffers.body[length..], note_watched_closing);
+    assert(length <= note_body_length_max);
+    buffers.body[length] = 0;
+    return .{ .summary = summary, .body = buffers.body[0..length :0] };
 }
 
 fn slice_append(output: []u8, text: []const u8) usize {
@@ -1085,4 +1169,84 @@ test note_write {
         longest_resumed.summary,
     );
     try std.testing.expectEqual(name_length_max, std.mem.count(u8, longest_resumed.body, "&amp;"));
+
+    // Watch-only notes report single and grouped growers with directory, application, and RAM,
+    // without a command line, and fit a worst-case 16-member group.
+    const watch_memory = procfs.Memory{
+        .ram_bytes_total = 32 * gib,
+        .ram_bytes_available = 4 * gib,
+        .swap_bytes_free = 0,
+    };
+    const watch_subjects = [_]Subject{
+        .{
+            .process = process_test("node", 101, 2 * gib),
+            .growth = .{ .bytes = 1 * gib, .within_ms = 500 },
+            .size_bytes_resumed = null,
+            .stopped_seen = false,
+        },
+        .{
+            .process = process_test("node", 102, 1 * gib),
+            .growth = .{ .bytes = 512 * mib, .within_ms = 500 },
+            .size_bytes_resumed = null,
+            .stopped_seen = false,
+        },
+    };
+    const watch_desc = [_]Description{
+        .{ .command = "", .directory = "~/repo", .application = "Alacritty" },
+        .{ .command = "", .directory = "~/repo", .application = "Alacritty" },
+    };
+    const watched_one = note_write(&.{ .watched = .{
+        .subjects = watch_subjects[0..1],
+        .descriptions = watch_desc[0..1],
+        .memory = watch_memory,
+    } }, &buffers);
+    try std.testing.expectEqualStrings("poomd would have paused node", watched_one.summary);
+    try std.testing.expectEqualStrings(
+        "node (PID 101): grew 1.0 GiB within 0.5 s, to 2.0 GiB.\n" ++
+            "Directory: ~/repo\n" ++
+            "Application: Alacritty\n" ++
+            "12% of RAM (4.0 GiB) is available.\n" ++
+            "Watch-only mode: nothing was paused.",
+        watched_one.body,
+    );
+
+    const watched_group = note_write(&.{ .watched = .{
+        .subjects = &watch_subjects,
+        .descriptions = &watch_desc,
+        .memory = null,
+    } }, &buffers);
+    try std.testing.expectEqualStrings(
+        "poomd would have paused 2 node processes",
+        watched_group.summary,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, watched_group.body, "Command:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, watched_group.body, "Directory: ~/repo") != null);
+
+    const max_u64 = std.math.maxInt(u64);
+    const max_dir: [directory_length_max]u8 = @splat('&');
+    const max_app: [application_length_max]u8 = @splat('&');
+    var full_watch: [members_max]Subject = undefined;
+    var full_watch_desc: [members_max]Description = undefined;
+    for (&full_watch, &full_watch_desc) |*entry, *desc| {
+        entry.* = .{
+            .process = process_test("&&&&&&&&&&&&&&&", std.math.maxInt(i32), max_u64),
+            .growth = .{ .bytes = max_u64, .within_ms = max_u64 },
+            .size_bytes_resumed = max_u64,
+            .stopped_seen = false,
+        };
+        desc.* = .{ .command = "", .directory = &max_dir, .application = &max_app };
+    }
+    const longest_watched = note_write(&.{ .watched = .{
+        .subjects = &full_watch,
+        .descriptions = &full_watch_desc,
+        .memory = .{
+            .ram_bytes_total = max_u64,
+            .ram_bytes_available = max_u64,
+            .swap_bytes_free = 0,
+        },
+    } }, &buffers);
+    try std.testing.expectEqualStrings(
+        "poomd would have paused 16 &&&&&&&&&&&&&&& processes",
+        longest_watched.summary,
+    );
 }

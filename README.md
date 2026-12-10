@@ -67,6 +67,7 @@ Set them in the unit with `systemctl --user edit poomd`, as `Environment=` lines
 |---|---|---|
 | `POOMD_LOW_PERCENT` | `15` | Memory is low below this share of RAM available, 1 to 99. |
 | `POOMD_INTERVAL_MS` | `500` | How often it checks, 100 to 10000 ms. |
+| `POOMD_WATCH_ONLY` | `0` | Set to `1` to report what poomd would pause without pausing anything new. |
 
 A value outside its range stops poomd from starting, with the reason in the journal.
 
@@ -88,7 +89,9 @@ side by side grow alike, and are paused together. The window starts afresh after
 that what a paused process took is not blamed on another. It pauses at most five processes until
 memory recovers above the threshold. A process you resume is spared until its size reaches twice
 what it was at the resume (and at least 1 GiB more), while memory is low and falling; resuming it
-again sets a new mark.
+again sets a new mark. With `POOMD_WATCH_ONLY=1`, poomd makes the same choices and sends a short
+notification instead of pausing (omitting the command line since the process stays running); any
+processes already paused before a restart are still adopted and asked about.
 
 A process is identified by its PID and start time, and signalled through a pidfd, so a PID the
 kernel has reused is never signalled. Paused, quitting and spared processes are recorded in

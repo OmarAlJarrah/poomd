@@ -76,13 +76,15 @@ const Simulation = struct {
         replaces_id: u32,
     };
     const NoteSent = struct {
-        kind: enum { ended, resumed },
+        kind: enum { ended, resumed, watched },
         name: [15]u8,
         name_length: u8,
         outcomes: question.Outcomes,
         available_percent: ?question.Change,
         resumed_count: u32,
         mark_bytes_min: u64,
+        watched_pids: BoundedArrayType(i32, pauses_max),
+        watched_memory: ?procfs.Memory,
 
         fn name_slice(note: *const NoteSent) []const u8 {
             return note.name[0..note.name_length];
@@ -303,8 +305,14 @@ const Simulation = struct {
     }
 
     fn note_send(simulation: *Simulation, note: *const question.Note) void {
+        var described = note.*;
+        var descriptions: [pauses_max]question.Description = undefined;
+        if (note.* == .watched) {
+            for (descriptions[0..note.watched.subjects.len]) |*desc| desc.* = .empty;
+            described.watched.descriptions = descriptions[0..note.watched.subjects.len];
+        }
         var buffers: question.NoteBuffers = undefined;
-        const text = question.note_write(note, &buffers);
+        const text = question.note_write(&described, &buffers);
         assert(text.summary.len > 0);
         assert(text.body.len > 0);
         var recorded = NoteSent{
@@ -315,6 +323,8 @@ const Simulation = struct {
             .available_percent = null,
             .resumed_count = 0,
             .mark_bytes_min = 0,
+            .watched_pids = .empty,
+            .watched_memory = null,
         };
         switch (note.*) {
             .ended => |ended| {
@@ -330,6 +340,18 @@ const Simulation = struct {
                 @memcpy(recorded.name[0..resumed.name.len], resumed.name);
                 recorded.resumed_count = resumed.count;
                 recorded.mark_bytes_min = resumed.mark_bytes_min;
+            },
+            .watched => |watched| {
+                assert(watched.subjects.len > 0);
+                recorded.kind = .watched;
+                const first_name = watched.subjects[0].process.name_slice();
+                recorded.name_length = @intCast(first_name.len);
+                @memcpy(recorded.name[0..first_name.len], first_name);
+                for (watched.subjects) |*subject| {
+                    assert(!subject.stopped_seen);
+                    recorded.watched_pids.push(subject.process.identity.pid);
+                }
+                recorded.watched_memory = watched.memory;
             },
         }
         simulation.notes.push(recorded);
@@ -1838,4 +1860,275 @@ test "monitor, external actions, gone members, and full endings handle notes" {
     daemon_full.tick(&.{}, 6000);
     try testing.expectEqual(1, sim_full.signaled_count(14, .kill));
     try testing.expectEqual(3, sim_full.notes.count); // Only the 3 completed endings with keys.
+}
+
+test "watch-only reports the runaway and signals nothing" {
+    // Under watch-only mode, a growing runaway produces one watched note with raw RAM reading and
+    // zero process_signal calls.
+    var simulation = Simulation.empty;
+    simulation.process_add_named(50, 2 * gib, "steady");
+    simulation.process_add_named(100, 1 * gib, "node");
+    var config = config_test;
+    config.watch_only = true;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+
+    try testing.expectEqual(0, simulation.signals.count);
+    try testing.expectEqual(0, daemon.pauses_count());
+    try testing.expectEqual(0, simulation.questions.count);
+    try testing.expectEqual(1, simulation.notes.count);
+    const note = simulation.notes.get(0);
+    try testing.expectEqual(.watched, note.kind);
+    try testing.expectEqualStrings("node", note.name_slice());
+    try testing.expectEqualSlices(i32, &.{100}, note.watched_pids.slice());
+    try testing.expectEqual(available_low_bytes, note.watched_memory.?.ram_bytes_available);
+}
+
+test "watch-only does not report a bystander while the reported runaway keeps growing" {
+    // After reporting PID 100, PID 100 keeps growing by 1 GiB/tick while bystander PID 200 grows
+    // slightly (40 MiB). Because PID 100's growth is given back before assessing, memory is not
+    // falling enough to falsely report PID 200, and PID 100 is not reported a second time.
+    var simulation = Simulation.empty;
+    simulation.process_add_named(100, 1 * gib, "runaway");
+    simulation.process_add_named(200, 1 * gib, "bystander");
+    var config = config_test;
+    config.watch_only = true;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(1, simulation.notes.count);
+
+    // Runaway takes another 1 GiB; bystander takes only 40 MiB (< 64 MiB fall_bytes_min).
+    simulation.grow(100, 1 * gib);
+    simulation.grow(200, 40 * mib);
+    simulation.available_set(available_low_bytes - 1 * gib - 40 * mib);
+    daemon.tick(&.{}, 1000);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(0, simulation.signals.count);
+
+    // Runaway takes another 1 GiB while bystander stays flat: still no second report.
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes - 2 * gib - 40 * mib);
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(1, simulation.notes.count);
+    try testing.expectEqual(0, simulation.signals.count);
+}
+
+test "watch-only honours episode limit, restored pauses, gone reported, and early recovery" {
+    // Episode cap stops after pauses_per_episode_max (2) reports; restored pauses still adopt and
+    // accept test answers; a gone reported process stops contributing give-back; fast recovery
+    // with given-back growth clears the reported list.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 100, 101, 102 }) |pid| simulation.process_add_named(pid, 1 * gib, "worker");
+    var config = config_test;
+    config.watch_only = true;
+    config.pauses_per_episode_max = 2;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    simulation.grow(101, 1 * gib);
+    simulation.available_set(available_low_bytes - 1 * gib);
+    daemon.tick(&.{}, 1000);
+    simulation.grow(102, 1 * gib);
+    simulation.available_set(available_low_bytes - 2 * gib);
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(2, daemon.reported.count);
+    try testing.expectEqual(2, simulation.notes.count); // PID 102 skipped by episode cap.
+    try testing.expectEqual(0, simulation.signals.count);
+
+    // Restored paused process is still adopted and answered (including POOMD_TEST_ANSWER) while
+    // new growers remain watch-only.
+    var sim_restore = Simulation.empty;
+    sim_restore.process_add_named(10, 1 * gib, "old");
+    sim_restore.get(10).state = .stopped;
+    sim_restore.process_add_named(20, 1 * gib, "new");
+    var cfg_restore = config_test;
+    cfg_restore.watch_only = true;
+    cfg_restore.answer_automatic = .quit;
+    var daemon_restore: Daemon = undefined;
+    daemon_restore.init(&sim_restore, &cfg_restore);
+    daemon_restore.restore(&.{
+        .{ .paused = .{ .process = sim_restore.get(10).process, .notification_id = 0 } },
+    }, 0);
+    sim_restore.available_set(available_near_bytes);
+    daemon_restore.tick(&.{}, 0);
+    try testing.expectEqual(1, sim_restore.signaled_count(10, .terminate));
+    try testing.expectEqual(1, sim_restore.signaled_count(10, .@"resume"));
+    sim_restore.grow(20, 1 * gib);
+    sim_restore.available_set(available_low_bytes);
+    daemon_restore.tick(&.{}, 500);
+    try testing.expectEqual(0, sim_restore.signaled_count(20, .stop));
+    try testing.expectEqual(2, sim_restore.notes.count); // 1 ended note for 10 + 1 watched for 20.
+    try testing.expectEqual(.watched, sim_restore.notes.get(1).kind);
+
+    // Fast runaway reported one interval ahead of low: with its subsequent growth given back,
+    // available stays above low on the next tick, ending the episode and clearing reported.
+    var sim_fast = Simulation.empty;
+    sim_fast.process_add_named(100, 1 * gib, "fast");
+    var daemon_fast: Daemon = undefined;
+    daemon_fast.init(&sim_fast, &config);
+    sim_fast.available_set(20 * gib);
+    daemon_fast.tick(&.{}, 0);
+    sim_fast.available_set(14 * gib); // Projected 8 GiB -> near, starts window.
+    daemon_fast.tick(&.{}, 500);
+    sim_fast.grow(100, 6 * gib);
+    sim_fast.available_set(8 * gib); // Projected 2 GiB -> low + falling, reports 100.
+    daemon_fast.tick(&.{}, 1000);
+    try testing.expectEqual(1, daemon_fast.reported.count);
+    // Runaway grows another 6 GiB (real available drops to 2 GiB), but giving back 6 GiB keeps
+    // effective available steady at 8 GiB (above 4.8 GiB low) -> episode ends, reported clears.
+    sim_fast.grow(100, 6 * gib);
+    sim_fast.available_set(2 * gib);
+    daemon_fast.tick(&.{}, 1500);
+    try testing.expectEqual(0, daemon_fast.reported.count);
+    try testing.expectEqual(0, daemon_fast.episode_pause_count);
+
+    // Gone reported process no longer contributes to give-back: another grower is then caught.
+    var sim_gone = Simulation.empty;
+    sim_gone.process_add_named(100, 1 * gib, "first");
+    sim_gone.process_add_named(101, 1 * gib, "second");
+    var daemon_gone: Daemon = undefined;
+    daemon_gone.init(&sim_gone, &config);
+    sim_gone.available_set(available_near_bytes);
+    daemon_gone.tick(&.{}, 0);
+    sim_gone.grow(100, 1 * gib);
+    sim_gone.available_set(available_low_bytes);
+    daemon_gone.tick(&.{}, 500);
+    try testing.expectEqual(1, daemon_gone.reported.count);
+    // PID 100 exits (no give-back for its earlier growth) while PID 101 takes 1 GiB.
+    sim_gone.get(100).state = .gone;
+    sim_gone.grow(101, 1 * gib);
+    sim_gone.available_set(available_low_bytes - 1 * gib);
+    daemon_gone.tick(&.{}, 1000);
+    try testing.expectEqual(2, sim_gone.notes.count);
+    try testing.expectEqualSlices(i32, &.{101}, sim_gone.notes.get(1).watched_pids.slice());
+}
+
+test "watch-only reports the exact processes act mode pauses across scenarios" {
+    // Runs pausing scenarios in both act mode and watch-only mode and checks that watch-only
+    // reports the exact same PIDs in the same order that act mode pauses.
+    const Scenario = enum {
+        single_runaway,
+        slow_leak,
+        workers_same_name,
+        workers_different_names,
+        fast_runaway_ahead_of_low,
+        resumed_process_doubles,
+    };
+    inline for (std.enums.values(Scenario)) |scenario| {
+        var act_pids = BoundedArrayType(i32, pauses_max).empty;
+        var watch_pids = BoundedArrayType(i32, pauses_max).empty;
+        inline for (.{ false, true }) |watch_only| {
+            var simulation = Simulation.empty;
+            var config = config_test;
+            config.watch_only = watch_only;
+            config.pauses_per_episode_max = pauses_max;
+            var daemon: Daemon = undefined;
+            daemon.init(&simulation, &config);
+
+            switch (scenario) {
+                .single_runaway => {
+                    simulation.process_add_named(50, 2 * gib, "steady");
+                    simulation.process_add_named(100, 1 * gib, "node");
+                    simulation.available_set(available_near_bytes);
+                    daemon.tick(&.{}, 0);
+                    simulation.grow(100, 1 * gib);
+                    simulation.available_set(available_low_bytes);
+                    daemon.tick(&.{}, 500);
+                },
+                .slow_leak => {
+                    simulation.process_add_named(100, 1 * gib, "leak");
+                    simulation.available_set(available_near_bytes);
+                    daemon.tick(&.{}, 0);
+                    for (1..11) |step| {
+                        simulation.grow(100, 10 * mib);
+                        simulation.available_set(available_low_bytes - @as(u64, step) * 10 * mib);
+                        daemon.tick(&.{}, @as(u64, step) * 500);
+                    }
+                },
+                .workers_same_name => {
+                    for ([_]i32{ 100, 101, 102, 103 }) |pid| {
+                        simulation.process_add_named(pid, 1 * gib, "node");
+                    }
+                    simulation.available_set(available_near_bytes);
+                    daemon.tick(&.{}, 0);
+                    simulation.grow(100, 1 * gib);
+                    simulation.grow(101, 800 * mib);
+                    simulation.grow(102, 600 * mib);
+                    simulation.grow(103, 100 * mib); // Below half of 1 GiB: left alone.
+                    simulation.available_set(available_low_bytes);
+                    daemon.tick(&.{}, 500);
+                },
+                .workers_different_names => {
+                    simulation.process_add_named(100, 1 * gib, "node");
+                    simulation.process_add_named(101, 1 * gib, "cc1plus");
+                    simulation.process_add_named(102, 1 * gib, "node");
+                    simulation.available_set(available_near_bytes);
+                    daemon.tick(&.{}, 0);
+                    simulation.grow(100, 1 * gib);
+                    simulation.grow(101, 900 * mib);
+                    simulation.grow(102, 700 * mib);
+                    simulation.available_set(available_low_bytes);
+                    daemon.tick(&.{}, 500);
+                },
+                .fast_runaway_ahead_of_low => {
+                    simulation.process_add_named(50, 2 * gib, "steady");
+                    simulation.process_add_named(100, 1 * gib, "fast");
+                    simulation.available_set(20 * gib);
+                    daemon.tick(&.{}, 0);
+                    simulation.available_set(14 * gib);
+                    daemon.tick(&.{}, 500);
+                    simulation.grow(100, 6 * gib);
+                    simulation.available_set(8 * gib);
+                    daemon.tick(&.{}, 1000);
+                },
+                .resumed_process_doubles => {
+                    simulation.process_add_named(100, 2 * gib, "node");
+                    daemon.restore(&.{
+                        .{ .spared = .{ .process = simulation.get(100).process } },
+                    }, 0);
+                    simulation.available_set(available_near_bytes);
+                    daemon.tick(&.{}, 0);
+                    simulation.grow(100, 1 * gib); // 3 GiB, still under 4 GiB mark.
+                    simulation.available_set(available_low_bytes);
+                    daemon.tick(&.{}, 500);
+                    simulation.grow(100, 1 * gib); // 4 GiB, hits mark while low and falling.
+                    simulation.available_set(available_low_bytes - 1 * gib);
+                    daemon.tick(&.{}, 1000);
+                },
+            }
+
+            if (watch_only) {
+                try testing.expectEqual(0, simulation.signals.count);
+                for (simulation.notes.slice()) |*note| {
+                    try testing.expectEqual(.watched, note.kind);
+                    for (note.watched_pids.slice()) |pid| watch_pids.push(pid);
+                }
+            } else {
+                for (daemon.groups.slice()) |*group| {
+                    for (group.members.slice()) |*member| {
+                        act_pids.push(member.process.identity.pid);
+                    }
+                }
+            }
+        }
+        try testing.expect(act_pids.count > 0);
+        try testing.expectEqualSlices(i32, act_pids.slice(), watch_pids.slice());
+    }
 }

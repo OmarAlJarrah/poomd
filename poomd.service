@@ -36,6 +36,7 @@ UMask=0077
 # Settings, with their defaults:
 # Environment=POOMD_LOW_PERCENT=15
 # Environment=POOMD_INTERVAL_MS=500
+# Environment=POOMD_WATCH_ONLY=0
 
 [Install]
 WantedBy=graphical-session.target
