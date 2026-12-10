@@ -85,10 +85,17 @@ pub fn load(paths: Paths, records: []Record) u32 {
             return 0;
         },
     };
-    return records_decode(text, paths.path, records);
+    return records_decode(.{ .text = text, .path = paths.path, .records = records });
 }
 
-fn records_decode(text: []const u8, path: []const u8, records: []Record) u32 {
+/// The records in `text`, read from `path`, which only the log names.
+fn records_decode(options: struct {
+    text: []const u8,
+    path: []const u8,
+    records: []Record,
+}) u32 {
+    const text = options.text;
+    const records = options.records;
     assert(records.len > 0);
     assert(records.len <= records_max);
 
@@ -98,11 +105,11 @@ fn records_decode(text: []const u8, path: []const u8, records: []Record) u32 {
         const line = lines.next() orelse break;
         if (line.len == 0) continue;
         const record = line_decode(line) orelse {
-            log.info("ignoring a malformed line in {s}", .{path});
+            log.info("ignoring a malformed line in {s}", .{options.path});
             continue;
         };
         if (count == records.len) {
-            log.info("ignoring extra records in {s}", .{path});
+            log.info("ignoring extra records in {s}", .{options.path});
             break;
         }
         records[count] = record;
@@ -298,15 +305,17 @@ test "line_decode: malformed lines are refused" {
 test "records_decode: empty, blank and malformed lines do not hide valid records" {
     // Empty and all-newline files decode to zero records without exhausting the line loop.
     var records: [4]Record = undefined;
-    try testing.expectEqual(0, records_decode("", "/test/poomd.state", &records));
-    try testing.expectEqual(0, records_decode("\n", "/test/poomd.state", &records));
-    try testing.expectEqual(0, records_decode("\n\n", "/test/poomd.state", &records));
+    const path = "/test/poomd.state";
+    inline for (.{ "", "\n", "\n\n" }) |empty| {
+        const decoded = records_decode(.{ .text = empty, .path = path, .records = &records });
+        try testing.expectEqual(0, decoded);
+    }
 
     // More blank and malformed lines than records_max, followed by a valid paused record: the
     // record must still be read rather than cut off by the record limit.
     const blanks: [records_max + 2]u8 = @splat('\n');
     const text = blanks ++ "garbage\n" ++ "paused 42 100 200 7 app\n";
-    const count = records_decode(text, "/test/poomd.state", &records);
+    const count = records_decode(.{ .text = text, .path = path, .records = &records });
     try testing.expectEqual(1, count);
     try testing.expectEqual(42, records[0].paused.process.identity.pid);
     try testing.expectEqualStrings("app", records[0].paused.process.name_slice());
