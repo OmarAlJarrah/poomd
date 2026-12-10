@@ -209,16 +209,16 @@ fn process_read(filter: *const Filter, pid: linux.pid_t, entry: *Process) ?proce
     const cgroup_fast = procfs.cgroup_read(pid) orelse return null;
     if (!cgroup_admitted(filter, cgroup_fast)) return null;
 
-    const dir_fd = procfs.dir_open(pid) orelse return null;
-    defer _ = linux.close(dir_fd);
-    const cgroup = procfs.cgroup_read_at(dir_fd) orelse return null;
+    const directory_fd = procfs.directory_open(pid) orelse return null;
+    defer _ = linux.close(directory_fd);
+    const cgroup = procfs.cgroup_read_at(directory_fd) orelse return null;
     if (!cgroup_admitted(filter, cgroup)) return null;
-    const status = procfs.status_read_at(dir_fd) orelse return null;
+    const status = procfs.status_read_at(directory_fd) orelse return null;
     for (status.uids) |uid| {
         if (uid != filter.uid) return null;
     }
     // The name points into procfs's buffer, which the next read reuses: it is copied at once.
-    const stat = procfs.stat_read_at(dir_fd) orelse return null;
+    const stat = procfs.stat_read_at(directory_fd) orelse return null;
     entry.* = .{
         .identity = .{ .pid = pid, .start_ticks = stat.start_ticks },
         .size_bytes = status.size_bytes(),
