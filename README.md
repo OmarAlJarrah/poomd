@@ -82,7 +82,9 @@ When memory is low and falling, it pauses the process that grew the most within 
 grew by 32 MiB or more, and with it every other that grew at least half as much: test workers run
 side by side grow alike, and are paused together. The window starts afresh after a pause, so
 that what a paused process took is not blamed on another. It pauses at most five processes until
-memory recovers above the threshold. A process you resume is never paused again.
+memory recovers above the threshold. A process you resume is spared until its size reaches twice
+what it was at the resume (and at least 1 GiB more), while memory is low and falling; resuming it
+again sets a new mark.
 
 A process is identified by its PID and start time, and signalled through a pidfd, so a PID the
 kernel has reused is never signalled. What is paused is recorded in
