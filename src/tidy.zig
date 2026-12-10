@@ -256,7 +256,7 @@ test "tidy: each rule draws the finding planted for it, and no other" {
     density_check(&totals);
 
     // The file as a whole draws three: its name has a hyphen, main.zig's text is empty here, and
-    // its one long function holds no assertion.
+    // its one long function holds one assertion where two are due.
     var planted = Findings.empty;
     planted.add(.{ .line_number = 0, .rule = .file_name });
     planted.add(.{ .line_number = 0, .rule = .file_imported });
