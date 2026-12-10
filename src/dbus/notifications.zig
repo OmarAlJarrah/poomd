@@ -109,6 +109,13 @@ pub const Client = struct {
     call_timeout_us: u64,
     pending: BoundedArrayType(Pending, pending_max),
     match_slots: [3]?*sd_bus.Slot,
+    /// The cookie of the last Notify call sent.
+    cookie_sent_max: u64,
+    /// `cookie_sent_max` when the bus last said that a server left the name. A call up to it
+    /// went to a server that has left the name, which may stay on the bus and never answer, and
+    /// no question waits for it; the newest of them may have reached the next server, if sent
+    /// after the change and before poomd read it.
+    owner_left_cookie_max: u64,
     /// The unique name of the server that has the name, as the bus last said, while
     /// `owner_known`; empty for none.
     owner_buffer: [owner_length_max]u8,
@@ -131,6 +138,8 @@ pub const Client = struct {
             .call_timeout_us = call_timeout_us,
             .pending = .empty,
             .match_slots = @splat(null),
+            .cookie_sent_max = 0,
+            .owner_left_cookie_max = 0,
             .owner_buffer = undefined,
             .owner_length = 0,
             .owner_known = false,
@@ -186,8 +195,11 @@ pub const Client = struct {
     }
 
     /// Follows the notification server's name to its new owner, from a NameOwnerChanged
-    /// signal. Unread, the change leaves the owner unknown.
+    /// signal. Unread, the change counts as a server leaving the name, to an owner unknown.
     pub fn owner_follow(client: *Client, change_read: ?OwnerChange) void {
+        assert(client.owner_left_cookie_max <= client.cookie_sent_max);
+        const owner_left = if (change_read) |change| change.owner_left else true;
+        if (owner_left) client.owner_left_cookie_max = client.cookie_sent_max;
         if (change_read) |change| {
             client.owner_set(change.owner_new);
         } else {
@@ -213,14 +225,17 @@ pub const Client = struct {
     }
 
     /// Sends a notification without waiting: returns the call's cookie, which the reply that
-    /// `callback` receives names, or null when the call could not be sent or `pending` is full.
+    /// `callback` receives names, or null when the call could not be sent, or `pending` is full
+    /// of calls to the server that has the name.
     pub fn notify_send(
         client: *Client,
         notification: *const Notification,
         userdata: ?*anyopaque,
         callback: Callback,
     ) ?u64 {
-        if (client.pending.full()) return null;
+        if (client.pending.full()) {
+            if (!client.pending_evict()) return null;
+        }
         const message = client.notify_message(notification) orelse return null;
         defer _ = sd_bus.sd_bus_message_unref(message);
 
@@ -241,8 +256,27 @@ pub const Client = struct {
             return null;
         }
         assert(cookie > 0); // Sending sealed the message, which gave it a cookie.
+        assert(cookie > client.cookie_sent_max); // sd-bus numbers a connection's messages up.
         client.pending.push(.{ .cookie = cookie, .slot = slot_held });
+        client.cookie_sent_max = cookie;
         return cookie;
+    }
+
+    /// Makes room in `pending` by releasing its oldest call, when that call went to a server
+    /// that has left the name, whose reply sd-bus then drops; false when it went to the server
+    /// that has the name. The oldest goes first: a call sent as the name changed hands may have
+    /// reached the server that has it now, and such a call is the newest of those sent before.
+    fn pending_evict(client: *Client) bool {
+        assert(client.pending.count > 0);
+        var oldest: u32 = 0;
+        for (client.pending.slice(), 0..) |entry, index| {
+            if (entry.cookie < client.pending.get(oldest).cookie) oldest = @intCast(index);
+        }
+        if (client.pending.get(oldest).cookie > client.owner_left_cookie_max) return false;
+        const removed = client.pending.swap_remove(oldest);
+        assert(removed.cookie <= client.owner_left_cookie_max);
+        _ = sd_bus.sd_bus_slot_unref(removed.slot);
+        return true;
     }
 
     /// The reply to a `notify_send` call, inside the callback it was sent with, by the call it
