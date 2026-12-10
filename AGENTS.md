@@ -36,6 +36,7 @@ Small blocks, each with one job and its own tests.
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
+| `testdata/tidy-planted.zig` | Each of tidy's rules broken once, for tidy's own test. Nothing compiles it. |
 
 ## Behaviour is injected as functions
 
@@ -113,7 +114,7 @@ in order: safety, performance, developer experience.
 `src/tidy.zig` fails the build when any of these breaks. It reads `build.zig` and every `.zig`
 file under `src/` (new files are picked up automatically):
 
-- Lines have 100 columns at most.
+- Files are UTF-8, and lines have 100 columns at most.
 - Functions have 70 lines at most. A function that returns a type, named in TitleCase ending in
   `Type`, declares the type: its methods are checked one by one instead.
 - Two assertions a function on average, across production code, counting functions of more than
@@ -131,6 +132,12 @@ file under `src/` (new files are picked up automatically):
 - `zig fmt --check` passes.
 
 When tidy is wrong, fix tidy, with a test for the case it missed; do not work around it.
+
+A rule that recognizes nothing leaves a clean tree clean, and passes. So each rule, a value of
+tidy's `Rule`, has a plant in `testdata/tidy-planted.zig`: a line that breaks it on purpose and
+ends by naming the finding it must draw (`draws: line_columns`). Tidy's test holds it to exactly
+those findings, and fails on a rule with no plant: a new rule comes with one. No comment in the
+code exempts a line from a rule; an exception is a change to tidy, with its reason beside it.
 
 ### Enforced by review
 
