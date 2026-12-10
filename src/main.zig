@@ -228,8 +228,8 @@ fn desktop_open(cgroup_required: []const u8) void {
     const client = notifications.Client.open(call_timeout_us) orelse
         exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
     desktop.init(client, cgroup_required);
-    // Subscribed before the server is asked its name, which tells the client the name's first
-    // owner: every later change then comes as a signal, read after that reply.
+    // Subscribed before the bus is asked who has the name, which the pass over received messages
+    // below ends with: every later change then comes as a signal, after the bus's answer.
     if (!desktop.subscribe()) {
         desktop.deinit();
         exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
@@ -250,7 +250,8 @@ fn desktop_open(cgroup_required: []const u8) void {
     // The signals that came while poomd waited for the server, changes of owner among them,
     // become events now, as many as the event queue holds, which the first tick applies before
     // it asks anything. Read after it, a change older than the server's reply would count its
-    // questions as sent to a server that left, and have them asked twice.
+    // questions as sent to a server that left, and have them asked twice. The pass ends by asking
+    // the bus who has the name: its answer comes before any reply to the first tick's questions.
     switch (desktop.received_process()) {
         .connected => {},
         .disconnected => {

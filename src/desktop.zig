@@ -2,12 +2,14 @@
 //! system monitor. CachyOS and Arch Linux with KDE Plasma come first, which shows in the
 //! system monitor's command, and in the monitor's name among the protected processes.
 //!
-//! The bus callbacks run inside a wait, and record events, which the next tick applies. They
-//! act on nothing: they only keep books, which the loop reads once they are done. The client
-//! keeps the slot of a call answered and the owner of the server's name, so that it can tell
-//! the next reply's server, and the notifications that a server without the name showed, which
-//! it closes after the pass; the desktop counts the button presses it ignored, and logs them
-//! once a wait, and once more as poomd exits.
+//! The bus callbacks run inside a wait, and record events, which the next tick applies. They act on
+//! nothing: they only keep books, which the loop reads once they are done. The client keeps the
+//! slot of a call answered; the owner of the server's name, so that it can tell the next reply's
+//! server, with the last call sent before a server left the name, up to which a call may be
+//! released for a new one, and whether the last answer to its question about the owner left it
+//! unknown, so that it asks again at the next interval; and the notifications that a server without
+//! the name showed, which it closes after the pass. The desktop counts the button presses it
+//! ignored, and logs them once a wait, and once more as poomd exits.
 
 const std = @import("std");
 const assert = std.debug.assert;
