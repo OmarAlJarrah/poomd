@@ -273,10 +273,14 @@ pub const Desktop = struct {
         return process.signal_send(identity, signal);
     }
 
-    fn question_send(desktop: *Desktop, subject: *const process_scan.Process) ?u64 {
-        assert(subject.identity.pid != desktop.filter.pid_own);
-        assert(subject.name_length > 0);
-        const text = question.text_write(subject, &desktop.question_buffers);
+    fn question_send(
+        desktop: *Desktop,
+        subject: *const question.Subject,
+        memory: ?procfs.Memory,
+    ) ?u64 {
+        assert(subject.process.identity.pid != desktop.filter.pid_own);
+        assert(subject.process.name_length > 0);
+        const text = question.text_write(subject, memory, &desktop.question_buffers);
         const notification = notifications.Notification{
             .application = "poomd",
             .icon = "dialog-warning",

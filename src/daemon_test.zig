@@ -14,6 +14,7 @@ const Event = @import("event.zig").Event;
 const process = @import("linux/process.zig");
 const procfs = @import("linux/procfs.zig");
 const Process = @import("linux/process_scan.zig").Process;
+const question = @import("question.zig");
 const state_file = @import("state_file.zig");
 
 const mib = 1024 * 1024;
@@ -37,6 +38,7 @@ const config_test: Config = config: {
 
 const Simulation = struct {
     memory: procfs.Memory,
+    memory_unreadable: bool,
     processes: BoundedArrayType(Simulated, 8),
     /// Whether a stop stays on its way, the process still running, until `stops_deliver`.
     stops_delayed: bool,
@@ -47,6 +49,7 @@ const Simulation = struct {
     request_last: u64,
     closes: BoundedArrayType(u32, 16),
     signals: BoundedArrayType(Signaled, 16),
+    questions: BoundedArrayType(QuestionSent, 16),
 
     const Simulated = struct {
         process: Process,
@@ -56,6 +59,7 @@ const Simulation = struct {
     };
 
     const Signaled = struct { pid: i32, signal: process.Signal };
+    const QuestionSent = struct { subject: question.Subject, memory: ?procfs.Memory };
 
     const effects = EffectsType(Simulation){
         .memory_read = memory_read,
@@ -70,6 +74,7 @@ const Simulation = struct {
 
     const empty = Simulation{
         .memory = .{ .ram_bytes_total = 32 * gib, .ram_bytes_available = 0, .swap_bytes_free = 0 },
+        .memory_unreadable = false,
         .processes = .empty,
         .stops_delayed = false,
         .signals_fail = false,
@@ -77,6 +82,7 @@ const Simulation = struct {
         .request_last = 0,
         .closes = .empty,
         .signals = .empty,
+        .questions = .empty,
     };
 
     fn process_add(simulation: *Simulation, pid: i32, size_bytes: u64) void {
@@ -152,6 +158,7 @@ const Simulation = struct {
     }
 
     fn memory_read(simulation: *Simulation) ?procfs.Memory {
+        if (simulation.memory_unreadable) return null;
         return simulation.memory;
     }
 
@@ -202,8 +209,13 @@ const Simulation = struct {
         return true;
     }
 
-    fn question_send(simulation: *Simulation, subject: *const Process) ?u64 {
-        assert(subject.identity.pid > 0);
+    fn question_send(
+        simulation: *Simulation,
+        subject: *const question.Subject,
+        memory: ?procfs.Memory,
+    ) ?u64 {
+        assert(subject.process.identity.pid > 0);
+        simulation.questions.push(.{ .subject = subject.*, .memory = memory });
         simulation.request_last += 1;
         return simulation.request_last;
     }
@@ -554,13 +566,17 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
     // Not closed: the process exited, and the ID may be another application's by now.
     try testing.expect(!simulation.closed(12));
     try testing.expectEqual(1, daemon.pauses.count);
-    try testing.expect(daemon.pauses.get(0).process.identity.eql(simulation.identity_of(100)));
+    const restored_identity = daemon.pauses.get(0).subject.process.identity;
+    try testing.expect(restored_identity.eql(simulation.identity_of(100)));
     try testing.expectEqual(2, daemon.spared.count); // 102, which runs, and 50.
 
-    // The adopted pause is asked about at once, and what was restored is written back.
+    // The adopted pause is asked about at once, without growth, and what was restored is saved.
     simulation.available_set(20 * gib);
     daemon.tick(&.{}, 0);
     try testing.expectEqual(1, simulation.request_last);
+    try testing.expectEqual(1, simulation.questions.count);
+    try testing.expectEqual(null, simulation.questions.get(0).subject.growth);
+    try testing.expectEqual(20 * gib, simulation.questions.get(0).memory.?.ram_bytes_available);
     var written: [Daemon.records_max]state_file.Record = undefined;
     try testing.expectEqual(3, daemon.records_write(&written));
 }
@@ -741,4 +757,253 @@ test "after a pause, the fall it stopped is not pinned on a bystander" {
     daemon.tick(&.{}, 1500);
     try testing.expectEqual(1, daemon.pauses.count);
     try testing.expectEqual(0, simulation.signaled_count(101, .stop));
+}
+
+test "a question states the growth and the span the daemon measured" {
+    // Process 100 grows across two checks in a 6.5 s window; process 200 appears partway through
+    // and grows at least half as much. Each question carries that process's measured growth and
+    // the window's span, plus the check's available RAM.
+    var simulation = Simulation.empty;
+    simulation.process_add(50, 2 * gib);
+    simulation.process_add(100, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const window_start_ms = 10_000;
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, window_start_ms);
+    simulation.grow(100, 400 * mib);
+    simulation.process_add(200, 100 * mib);
+    daemon.tick(&.{}, window_start_ms + 2500);
+    try testing.expectEqual(0, daemon.pauses.count);
+
+    simulation.grow(100, 1400 * mib);
+    simulation.grow(200, 1000 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, window_start_ms + 6500);
+    try testing.expectEqual(2, simulation.questions.count);
+
+    var saw_100 = false;
+    var saw_200 = false;
+    for (simulation.questions.slice()) |sent| {
+        try testing.expectEqual(available_low_bytes, sent.memory.?.ram_bytes_available);
+        if (sent.subject.process.identity.pid == 100) {
+            saw_100 = true;
+            try testing.expectEqual(1 * gib + 1800 * mib, sent.subject.process.size_bytes);
+            try testing.expectEqual(
+                question.Growth{ .bytes = 1800 * mib, .within_ms = 6500 },
+                sent.subject.growth.?,
+            );
+        }
+        if (sent.subject.process.identity.pid == 200) {
+            saw_200 = true;
+            try testing.expectEqual(1100 * mib, sent.subject.process.size_bytes);
+            try testing.expectEqual(
+                question.Growth{ .bytes = 1000 * mib, .within_ms = 6500 },
+                sent.subject.growth.?,
+            );
+        }
+    }
+    try testing.expect(saw_100);
+    try testing.expect(saw_200);
+}
+
+test "a repeated question carries its own check's memory reading, or none when unreadable" {
+    // A repeat after the notification closes uses the repeat check's available RAM while keeping
+    // the original growth; when /proc/meminfo cannot be read, the repeat carries no reading.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    try testing.expectEqual(1, simulation.questions.count);
+    const first_growth = simulation.questions.get(0).subject.growth.?;
+    const first_available = simulation.questions.get(0).memory.?.ram_bytes_available;
+    try testing.expectEqual(available_low_bytes, first_available);
+
+    const repeat_ms = config_test.notification_repeat_ms;
+    tick_with(
+        &daemon,
+        .{ .notify_reply = .{ .request = 1, .notification_id = 7, .from_owner = true } },
+        1000,
+    );
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, 1000);
+    simulation.available_set(10 * gib);
+    daemon.tick(&.{}, 1000 + repeat_ms);
+    try testing.expectEqual(2, simulation.questions.count);
+    try testing.expectEqual(first_growth, simulation.questions.get(1).subject.growth.?);
+    try testing.expectEqual(10 * gib, simulation.questions.get(1).memory.?.ram_bytes_available);
+
+    const closed_at = 1000 + repeat_ms + 500;
+    tick_with(
+        &daemon,
+        .{ .notify_reply = .{ .request = 2, .notification_id = 8, .from_owner = true } },
+        closed_at,
+    );
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 8 } }, closed_at);
+    simulation.memory_unreadable = true;
+    daemon.tick(&.{}, closed_at + repeat_ms);
+    try testing.expectEqual(3, simulation.questions.count);
+    try testing.expectEqual(first_growth, simulation.questions.get(2).subject.growth.?);
+    try testing.expectEqual(null, simulation.questions.get(2).memory);
+}
+
+test "a restored pause asked while /proc/meminfo is unreadable carries no growth or memory" {
+    // A restored pause carries null growth; when /proc/meminfo is unreadable on the ask tick,
+    // question_send fires with both growth and memory null, then reads memory once readable.
+    var simulation = Simulation.empty;
+    simulation.process_add(100, 1 * gib);
+    simulation.get(100).state = .stopped;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const records = [_]state_file.Record{
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
+    };
+    daemon.restore(&records);
+    try testing.expectEqual(1, daemon.pauses.count);
+
+    simulation.memory_unreadable = true;
+    daemon.tick(&.{}, 0);
+    try testing.expectEqual(1, simulation.request_last);
+    try testing.expectEqual(1, simulation.questions.count);
+    const first = simulation.questions.get(0);
+    try testing.expect(first.subject.process.identity.eql(simulation.identity_of(100)));
+    try testing.expectEqual(null, first.subject.growth);
+    try testing.expectEqual(null, first.memory);
+
+    // Once /proc/meminfo is readable on a repeat, RAM appears while growth stays null.
+    tick_with(&daemon, reply_from_owner(1, 7), 500);
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, 500);
+    simulation.memory_unreadable = false;
+    simulation.available_set(18 * gib);
+    daemon.tick(&.{}, 500 + config_test.notification_repeat_ms);
+    try testing.expectEqual(2, simulation.questions.count);
+    try testing.expectEqual(null, simulation.questions.get(1).subject.growth);
+    try testing.expectEqual(18 * gib, simulation.questions.get(1).memory.?.ram_bytes_available);
+}
+
+test "a server-change re-ask carries the current memory reading and keeps original growth" {
+    // When the notification server is replaced or leaves while a question is on screen or in
+    // flight, the re-ask uses that tick's memory reading (or null if unreadable) and preserves
+    // the pause's original growth.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    const first = simulation.questions.get(0);
+    const first_growth = first.subject.growth.?;
+    try testing.expectEqual(available_low_bytes, first.memory.?.ram_bytes_available);
+
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    simulation.available_set(12 * gib);
+    tick_with(&daemon, server_replaced, 1500);
+    try testing.expectEqual(2, simulation.questions.count);
+    const second = simulation.questions.get(1);
+    try testing.expectEqual(first_growth, second.subject.growth.?);
+    try testing.expectEqual(12 * gib, second.memory.?.ram_bytes_available);
+
+    // An unreadable /proc/meminfo on a subsequent owner_left leaves memory null, not stale.
+    simulation.memory_unreadable = true;
+    tick_with(&daemon, server_stopped, 2000);
+    try testing.expectEqual(3, simulation.questions.count);
+    const third = simulation.questions.get(2);
+    try testing.expectEqual(first_growth, third.subject.growth.?);
+    try testing.expectEqual(null, third.memory);
+}
+
+test "a grower paused in the same millisecond as window start records a zero span" {
+    // When the check that triggers a pause shares the window's start timestamp, the recorded
+    // growth carries within_ms == 0; formatting then clamps the span to 0.1 s.
+    var simulation = Simulation.empty;
+    simulation.process_add(50, 2 * gib);
+    simulation.process_add(100, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const same_ms = 1000;
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, same_ms);
+    try testing.expectEqual(0, daemon.pauses.count);
+
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, same_ms);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(1, simulation.questions.count);
+    const sent = simulation.questions.get(0);
+    try testing.expectEqual(
+        question.Growth{ .bytes = 1 * gib, .within_ms = 0 },
+        sent.subject.growth.?,
+    );
+    var buffers: question.Buffers = undefined;
+    const text = question.text_write(&sent.subject, sent.memory, &buffers);
+    try testing.expect(std.mem.indexOf(u8, text.body, "within 0.1 s") != null);
+    try testing.expect(std.mem.indexOf(u8, text.body, "within 0.0 s") == null);
+}
+
+test "distinct pauses across separate windows keep their own growth while refreshing RAM" {
+    // Pausing one runaway starts a fresh window; a second runaway paused in the later window
+    // records only that window's growth and span, and repeats of each refresh only available RAM.
+    var simulation = Simulation.empty;
+    simulation.process_add(50, 2 * gib);
+    simulation.process_add(100, 1 * gib);
+    simulation.process_add(200, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const window_one_start_ms = 10_000;
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, window_one_start_ms);
+
+    // Window one: 100 grows 1 GiB in 1.5 s while 200 stays under half, starting window two.
+    const window_two_start_ms = window_one_start_ms + 1500;
+    simulation.grow(100, 1 * gib);
+    simulation.grow(200, 100 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, window_two_start_ms);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(1, simulation.questions.count);
+    const growth_100 = question.Growth{ .bytes = 1 * gib, .within_ms = 1500 };
+    try testing.expectEqual(growth_100, simulation.questions.get(0).subject.growth.?);
+    try testing.expectEqual(
+        available_low_bytes,
+        simulation.questions.get(0).memory.?.ram_bytes_available,
+    );
+
+    // Dismiss 100's notification so it repeats later, then let process 200 grow in window two.
+    const closed_100_ms = window_two_start_ms + 500;
+    tick_with(&daemon, reply_from_owner(1, 7), closed_100_ms);
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, closed_100_ms);
+
+    const paused_200_ms = window_two_start_ms + 3500;
+    simulation.grow(200, 600 * mib);
+    simulation.available_set(3 * gib);
+    daemon.tick(&.{}, paused_200_ms);
+    try testing.expectEqual(2, daemon.pauses.count);
+    try testing.expectEqual(2, simulation.questions.count);
+    const growth_200 = question.Growth{ .bytes = 600 * mib, .within_ms = 3500 };
+    try testing.expectEqual(growth_200, simulation.questions.get(1).subject.growth.?);
+    try testing.expectEqual(3 * gib, simulation.questions.get(1).memory.?.ram_bytes_available);
+
+    // Dismiss 200's notification too, then let each pause repeat with distinct RAM readings.
+    const closed_200_ms = paused_200_ms + 500;
+    tick_with(&daemon, reply_from_owner(2, 8), closed_200_ms);
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 8 } }, closed_200_ms);
+
+    const repeat_ms = config_test.notification_repeat_ms;
+    simulation.available_set(9 * gib);
+    daemon.tick(&.{}, closed_100_ms + repeat_ms);
+    try testing.expectEqual(3, simulation.questions.count);
+    try testing.expect(simulation.questions.get(2).subject.process.identity.eql(
+        simulation.identity_of(100),
+    ));
+    try testing.expectEqual(growth_100, simulation.questions.get(2).subject.growth.?);
+    try testing.expectEqual(9 * gib, simulation.questions.get(2).memory.?.ram_bytes_available);
+
+    simulation.available_set(11 * gib);
+    daemon.tick(&.{}, closed_200_ms + repeat_ms);
+    try testing.expectEqual(4, simulation.questions.count);
+    try testing.expect(simulation.questions.get(3).subject.process.identity.eql(
+        simulation.identity_of(200),
+    ));
+    try testing.expectEqual(growth_200, simulation.questions.get(3).subject.growth.?);
+    try testing.expectEqual(11 * gib, simulation.questions.get(3).memory.?.ram_bytes_available);
 }
