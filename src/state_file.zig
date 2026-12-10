@@ -84,6 +84,8 @@ pub fn load(paths: Paths, records: []Record) u32 {
         .ok => |text| text,
         .missing => return 0,
         .failed => {
+            // The processes it lists as paused stay stopped, and nothing asks about them: a scan
+            // skips stopped processes, which may be someone else's. Issue #20 tracks the fix.
             unreadable_set_aside(paths);
             return 0;
         },
