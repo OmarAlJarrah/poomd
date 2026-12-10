@@ -15,6 +15,62 @@ const clock = @import("linux/clock.zig");
 const sd_bus = @import("dbus/sd_bus.zig");
 const Message = sd_bus.Message;
 
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const settings = settings_parse(init.args.vector) orelse {
+        std.debug.print(usage, .{});
+        return @backingInt(Exit.usage);
+    };
+    var bus_opened: ?*sd_bus.Bus = null;
+    const opened = sd_bus.sd_bus_open_user(&bus_opened);
+    if (opened < 0) {
+        info("could not connect to the session bus (errno {d}): start a private bus, and point " ++
+            "DBUS_SESSION_BUS_ADDRESS at it", .{-opened});
+        return @backingInt(Exit.bus_missing);
+    }
+    const bus = bus_opened.?;
+    const requested = sd_bus.sd_bus_request_name(bus, bus_name, 0);
+    if (requested < 0) {
+        // Without SD_BUS_NAME_QUEUE, EEXIST says that another connection owns the name; any
+        // other error is the bus refusing it, as its policy may.
+        if (requested == -@as(c_int, @backingInt(std.os.linux.E.EXIST))) {
+            info("{s} is taken: point DBUS_SESSION_BUS_ADDRESS at a private bus", .{bus_name});
+            return @backingInt(Exit.name_taken);
+        }
+        info("could not own {s} (errno {d})", .{ bus_name, -requested });
+        return @backingInt(Exit.name_refused);
+    }
+    assert(settings.reply_delay_ms <= delay_ms_max);
+    server_one = .{
+        .bus = bus,
+        .settings = settings,
+        .notification_id_last = 0,
+        .schedule = .empty,
+    };
+    if (sd_bus.sd_bus_add_object(bus, null, object_path, method_callback, &server_one) < 0) {
+        info("could not serve {s}", .{object_path});
+        return @backingInt(Exit.bus_missing);
+    }
+    info("serving {s}", .{bus_name});
+
+    for (0..lifetime_ms / wait_ms) |_| {
+        if (!messages_process(bus)) return @backingInt(Exit.disconnected);
+        const now_ms = clock.monotonic_ms();
+        for (0..due_max) |_| {
+            const due = server_one.schedule.take_due(now_ms) orelse break;
+            if (due.call) |call| {
+                server_one.reply(call, due.notification_id, now_ms);
+            } else {
+                server_one.press(due.notification_id);
+            }
+        }
+        if (sd_bus.sd_bus_flush(bus) < 0) return @backingInt(Exit.disconnected);
+        if (sd_bus.sd_bus_wait(bus, wait_ms * std.time.us_per_ms) < 0) {
+            return @backingInt(Exit.disconnected);
+        }
+    }
+    return @backingInt(Exit.done);
+}
+
 const usage =
     \\usage: integration-notifications KEY REPLY_DELAY_MS PRESS_AFTER_MS
     \\Serves org.freedesktop.Notifications on DBUS_SESSION_BUS_ADDRESS. It answers each Notify
@@ -223,62 +279,6 @@ const Exit = enum(u8) {
     disconnected = 5,
     name_refused = 6,
 };
-
-pub fn main(init: std.process.Init.Minimal) u8 {
-    const settings = settings_parse(init.args.vector) orelse {
-        std.debug.print(usage, .{});
-        return @backingInt(Exit.usage);
-    };
-    var bus_opened: ?*sd_bus.Bus = null;
-    const opened = sd_bus.sd_bus_open_user(&bus_opened);
-    if (opened < 0) {
-        info("could not connect to the session bus (errno {d}): start a private bus, and point " ++
-            "DBUS_SESSION_BUS_ADDRESS at it", .{-opened});
-        return @backingInt(Exit.bus_missing);
-    }
-    const bus = bus_opened.?;
-    const requested = sd_bus.sd_bus_request_name(bus, bus_name, 0);
-    if (requested < 0) {
-        // Without SD_BUS_NAME_QUEUE, EEXIST says that another connection owns the name; any
-        // other error is the bus refusing it, as its policy may.
-        if (requested == -@as(c_int, @backingInt(std.os.linux.E.EXIST))) {
-            info("{s} is taken: point DBUS_SESSION_BUS_ADDRESS at a private bus", .{bus_name});
-            return @backingInt(Exit.name_taken);
-        }
-        info("could not own {s} (errno {d})", .{ bus_name, -requested });
-        return @backingInt(Exit.name_refused);
-    }
-    assert(settings.reply_delay_ms <= delay_ms_max);
-    server_one = .{
-        .bus = bus,
-        .settings = settings,
-        .notification_id_last = 0,
-        .schedule = .empty,
-    };
-    if (sd_bus.sd_bus_add_object(bus, null, object_path, method_callback, &server_one) < 0) {
-        info("could not serve {s}", .{object_path});
-        return @backingInt(Exit.bus_missing);
-    }
-    info("serving {s}", .{bus_name});
-
-    for (0..lifetime_ms / wait_ms) |_| {
-        if (!messages_process(bus)) return @backingInt(Exit.disconnected);
-        const now_ms = clock.monotonic_ms();
-        for (0..due_max) |_| {
-            const due = server_one.schedule.take_due(now_ms) orelse break;
-            if (due.call) |call| {
-                server_one.reply(call, due.notification_id, now_ms);
-            } else {
-                server_one.press(due.notification_id);
-            }
-        }
-        if (sd_bus.sd_bus_flush(bus) < 0) return @backingInt(Exit.disconnected);
-        if (sd_bus.sd_bus_wait(bus, wait_ms * std.time.us_per_ms) < 0) {
-            return @backingInt(Exit.disconnected);
-        }
-    }
-    return @backingInt(Exit.done);
-}
 
 /// Handles the messages that have come, at most `messages_per_wait_max`; false when the bus is
 /// gone.

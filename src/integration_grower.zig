@@ -13,6 +13,23 @@ const linux = std.os.linux;
 const clock = @import("linux/clock.zig");
 const procfs = @import("linux/procfs.zig");
 
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const plan = plan_parse(init.args.vector) orelse {
+        std.debug.print(usage, .{});
+        return @backingInt(Exit.usage);
+    };
+    if (!cgroup_capped()) {
+        std.debug.print("integration-grower: refusing to run: its cgroup must set both " ++
+            "memory.max and memory.swap.max\n", .{});
+        return @backingInt(Exit.uncapped);
+    }
+    assert(plan.step_mib <= plan.total_mib);
+    if (!grow(plan)) return @backingInt(Exit.memory_refused);
+    std.debug.print("integration-grower: holding {d} MiB\n", .{plan.total_mib});
+    for (0..hold_ms / interval_ms_max) |_| clock.sleep_ms(interval_ms_max);
+    return @backingInt(Exit.grown);
+}
+
 const usage =
     \\usage: integration-grower STEP_MIB INTERVAL_MS TOTAL_MIB
     \\Takes STEP_MIB of memory every INTERVAL_MS until it holds TOTAL_MIB, then holds it.
@@ -51,23 +68,6 @@ comptime {
     assert(interval_ms_max * (hold_ms / interval_ms_max) == hold_ms);
     assert(step_mib_max <= total_mib_max);
     assert(mib % touch_stride_bytes == 0);
-}
-
-pub fn main(init: std.process.Init.Minimal) u8 {
-    const plan = plan_parse(init.args.vector) orelse {
-        std.debug.print(usage, .{});
-        return @backingInt(Exit.usage);
-    };
-    if (!cgroup_capped()) {
-        std.debug.print("integration-grower: refusing to run: its cgroup must set both " ++
-            "memory.max and memory.swap.max\n", .{});
-        return @backingInt(Exit.uncapped);
-    }
-    assert(plan.step_mib <= plan.total_mib);
-    if (!grow(plan)) return @backingInt(Exit.memory_refused);
-    std.debug.print("integration-grower: holding {d} MiB\n", .{plan.total_mib});
-    for (0..hold_ms / interval_ms_max) |_| clock.sleep_ms(interval_ms_max);
-    return @backingInt(Exit.grown);
 }
 
 /// The plan its arguments give, or null when one is missing, zero or too large.
