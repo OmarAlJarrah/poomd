@@ -136,7 +136,7 @@ fn memory_take(size_mib: u32) bool {
         0,
     );
     if (linux.errno(mapped) != .SUCCESS) return false;
-    const memory: [*]u8 = @ptrFromInt(mapped);
+    const memory: [*]volatile u8 = @ptrFromInt(mapped);
     // Not zero, which the kernel could leave unbacked.
     for (0..size_bytes / touch_stride_bytes) |page| memory[page * touch_stride_bytes] = 1;
     return true;
