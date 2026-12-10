@@ -52,6 +52,8 @@ const Simulation = struct {
         process: Process,
         state: process.State,
         admitted: bool,
+        /// A protected name: skipped by scans, still admitted on restore.
+        protected: bool,
         stop_pending: bool,
     };
 
@@ -92,6 +94,7 @@ const Simulation = struct {
             .process = entry,
             .state = .running,
             .admitted = true,
+            .protected = false,
             .stop_pending = false,
         });
     }
@@ -155,12 +158,13 @@ const Simulation = struct {
         return simulation.memory;
     }
 
-    /// Like the real scan: running processes that qualify, never stopped ones.
+    /// Like the real scan: running processes that qualify, never stopped or protected ones.
     fn processes_scan(simulation: *Simulation, table: []Process) u32 {
         var count: u32 = 0;
         for (simulation.processes.slice()) |simulated| {
             if (simulated.state != .running) continue;
             if (!simulated.admitted) continue;
+            if (simulated.protected) continue;
             table[count] = simulated.process;
             count += 1;
         }
@@ -178,6 +182,7 @@ const Simulation = struct {
 
     fn process_admitted(simulation: *Simulation, identity: process.Identity) bool {
         const simulated = simulation.find(identity) orelse return false;
+        // Ignores `protected`, matching desktop.zig: a restored pause stays poomd's to ask about.
         return simulated.admitted;
     }
 
@@ -523,6 +528,42 @@ test "restore: duplicate paused records cannot place one process in both pauses 
     daemon.restore(&records);
     try testing.expectEqual(0, daemon.pauses.count);
     try testing.expectEqual(1, daemon.spared.count);
+}
+
+test "restore: a stopped process whose name is now protected is adopted and asked about" {
+    // A process poomd paused before its name was added to POOMD_PROTECT is skipped by scans, but
+    // restore ignores protected names so it does not stay stopped forever, unasked.
+    var simulation = Simulation.empty;
+    simulation.process_add(100, 1 * gib);
+    simulation.get(100).state = .stopped;
+    simulation.get(100).protected = true;
+    simulation.process_add(101, 1 * gib);
+    simulation.get(101).protected = true;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const records = [_]state_file.Record{
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
+    };
+    daemon.restore(&records);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expect(daemon.pauses.get(0).process.identity.eql(simulation.identity_of(100)));
+
+    // Asked about at once; meanwhile, a running protected grower is skipped by scans.
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    try testing.expectEqual(1, simulation.request_last);
+
+    simulation.grow(101, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(0, simulation.signaled_count(101, .stop));
+
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
+    try testing.expectEqual(0, daemon.pauses.count);
 }
 
 test "a runaway too fast for the near band is paused one interval ahead of memory turning low" {

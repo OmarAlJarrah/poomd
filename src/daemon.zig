@@ -28,7 +28,8 @@ pub fn EffectsType(comptime Context: type) type {
         /// Fills the table with the running processes that qualify, and returns how many.
         processes_scan: fn (context: *Context, table: []Process) u32,
         process_state: fn (context: *Context, identity: Identity) process.State,
-        /// Whether the process qualifies whatever its state: for one restored from the state file.
+        /// Whether the process qualifies whatever its state: for one restored from the state file,
+        /// checking the user, the cgroup and the identity, not protected names.
         process_admitted: fn (context: *Context, identity: Identity) bool,
         process_signal: fn (context: *Context, identity: Identity, signal: process.Signal) bool,
         /// Sends the question about a paused process. Returns the request, which a `notify_reply`

@@ -32,6 +32,7 @@ not a cgroup, and the choice to kill stays yours.
 - Terminals and multiplexers: alacritty, foot, ghostty, gnome-terminal, kitty, konsole, ptyxis,
   screen, tmux, wezterm, yakuake, zellij. Pausing one would freeze every session inside it.
 - The system monitor, so that you can always open it.
+- Programs you list in `POOMD_PROTECT`.
 - Other users' processes, and programs that run with another user's rights (set-user-ID).
 
 poomd guards against accidents, such as a runaway test or a leak, not against a program that
@@ -61,8 +62,9 @@ Set them in the unit with `systemctl --user edit poomd`, as `Environment=` lines
 |---|---|---|
 | `POOMD_LOW_PERCENT` | `15` | Memory is low below this share of RAM available, 1 to 99. |
 | `POOMD_INTERVAL_MS` | `500` | How often it checks, 100 to 10000 ms. |
+| `POOMD_PROTECT` | empty | Comma-separated process names poomd never pauses beside the built-in ones: up to 16 kernel names of 1 to 15 bytes of printable UTF-8, with spaces around each trimmed (for example `Environment="POOMD_PROTECT=qemu-system-x86,Isolated Web Co"`). Names containing a comma cannot be written. |
 
-A value outside its range stops poomd from starting, with the reason in the journal.
+An invalid setting stops poomd from starting, with the reason in the journal.
 
 ## How it decides
 

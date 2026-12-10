@@ -47,7 +47,9 @@ const linux = std.os.linux;
 const build_options = @import("build_options");
 const clock = @import("linux/clock.zig");
 const Config = @import("config.zig").Config;
+const ConfigInvalid = @import("config.zig").Invalid;
 const config_parse = @import("config.zig").parse;
+const names_protected_user_max = @import("config.zig").names_protected_user_max;
 const ParseOptions = @import("config.zig").ParseOptions;
 const DaemonType = @import("daemon.zig").DaemonType;
 const Desktop = @import("desktop.zig").Desktop;
@@ -69,13 +71,16 @@ pub const std_options: std.Options = .{
 pub fn main() noreturn {
     const config = config_read();
     state_paths_init();
-    desktop_open(config.cgroup_required);
+    desktop_open(config.cgroup_required, config.names_protected_user_slice());
     memory_lock();
     daemon.init(&desktop, &config);
     state_restore();
 
     if (build_options.test_switches) {
         log.info("a build for tests: POOMD_ONLY_CGROUP and POOMD_TEST_ANSWER are read", .{});
+    }
+    if (config.names_protected_user_count > 0) {
+        names_protected_log(config.names_protected_user_slice());
     }
     log.info("watching: pauses the biggest growers below {d}% of RAM available while it falls", .{
         config.available_percent_low,
@@ -123,6 +128,24 @@ const server_attempts_max = 24;
 const server_attempt_interval_ms = 5 * std.time.ms_per_s;
 /// The launchers of the system monitor that one tick collects at most.
 const children_reaped_max = 64;
+const names_protected_separator = ", ";
+const names_protected_log_length_max = names_protected_user_max *
+    process_scan.name_length_max +
+    (names_protected_user_max - 1) * names_protected_separator.len;
+const config_invalid_variable_length_max = 32;
+const config_invalid_value_length_max = 256;
+const config_invalid_reason_length_max = reason_max: {
+    var max: usize = 0;
+    for (std.enums.values(ConfigInvalid.Reason)) |reason| {
+        max = @max(max, reason.text().len);
+    }
+    break :reason_max max;
+};
+const config_invalid_length_max = config_invalid_variable_length_max +
+    config_invalid_value_length_max +
+    config_invalid_reason_length_max +
+    process_scan.name_length_max +
+    "= is invalid:  (\"\")".len;
 
 /// The unit's line that keeps systemd from restarting poomd after a permanent exit.
 const restart_prevent_line = line: {
@@ -191,10 +214,84 @@ fn config_read() Config {
             assert(config.pauses_per_episode_max > 0);
             break :config config;
         },
-        .invalid => |invalid| exit(.config_invalid, "{s}={s} is invalid: {s}", .{
-            invalid.variable, invalid.value, invalid.reason.text(),
-        }),
+        .invalid => |invalid| config_invalid_exit(invalid),
     };
+}
+
+fn config_invalid_exit(invalid: ConfigInvalid) noreturn {
+    var buffer: [config_invalid_length_max]u8 = undefined;
+    exit(.config_invalid, "{s}", .{config_invalid_format(invalid, &buffer)});
+}
+
+/// Formats an invalid setting for the startup log into `buffer`, sanitizing `invalid.value` so no
+/// control characters, bidi overrides or invalid UTF-8 reach stderr. For `.name_too_long`, appends
+/// the sanitized 15-byte prefix the kernel keeps.
+fn config_invalid_format(
+    invalid: ConfigInvalid,
+    buffer: *[config_invalid_length_max]u8,
+) []const u8 {
+    assert(invalid.variable.len > 0);
+    assert(invalid.variable.len <= config_invalid_variable_length_max);
+    var value_buffer: [config_invalid_value_length_max]u8 = undefined;
+    const value_length = process_scan.text_sanitize(invalid.value, &value_buffer);
+    const value = value_buffer[0..value_length];
+
+    const text = switch (invalid.reason) {
+        .name_too_long => text: {
+            assert(invalid.value.len > process_scan.name_length_max);
+            var prefix_buffer: [process_scan.name_length_max]u8 = undefined;
+            const prefix_length = process_scan.name_sanitize(
+                invalid.value[0..process_scan.name_length_max],
+                &prefix_buffer,
+            );
+            break :text std.fmt.bufPrint(buffer, "{s}={s} is invalid: {s} (\"{s}\")", .{
+                invalid.variable,
+                value,
+                invalid.reason.text(),
+                prefix_buffer[0..prefix_length],
+            }) catch unreachable;
+        },
+        else => std.fmt.bufPrint(buffer, "{s}={s} is invalid: {s}", .{
+            invalid.variable,
+            value,
+            invalid.reason.text(),
+        }) catch unreachable,
+    };
+    assert(text.len > 0);
+    assert(std.unicode.utf8ValidateSlice(text));
+    return text;
+}
+
+fn names_protected_log(names: []const []const u8) void {
+    assert(names.len > 0);
+    assert(names.len <= names_protected_user_max);
+    var buffer: [names_protected_log_length_max]u8 = undefined;
+    const text = names_protected_format(names, &buffer);
+    log.info("also protecting: {s}", .{text});
+}
+
+/// Joins `names` with `names_protected_separator` into `buffer`, which holds the longest list.
+fn names_protected_format(
+    names: []const []const u8,
+    buffer: *[names_protected_log_length_max]u8,
+) []const u8 {
+    assert(names.len > 0);
+    assert(names.len <= names_protected_user_max);
+    const separator = names_protected_separator;
+    var length: usize = 0;
+    for (names, 0..) |name, index| {
+        assert(name.len > 0);
+        assert(name.len <= process_scan.name_length_max);
+        if (index > 0) {
+            @memcpy(buffer[length..][0..separator.len], separator);
+            length += separator.len;
+        }
+        @memcpy(buffer[length..][0..name.len], name);
+        length += name.len;
+    }
+    assert(length > 0);
+    assert(length <= buffer.len);
+    return buffer[0..length];
 }
 
 /// Validates XDG_RUNTIME_DIR and formats the state file's paths before connecting to the bus, so
@@ -224,7 +321,10 @@ fn state_paths_init() void {
 }
 
 /// Connects to the notification server, waiting for it while the session starts.
-fn desktop_open(cgroup_required: []const u8) void {
+fn desktop_open(
+    cgroup_required: []const u8,
+    names_protected_user: []const []const u8,
+) void {
     var client = notifications.Client.open(call_timeout_us) orelse
         exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
     for (0..server_attempts_max) |attempt| {
@@ -241,7 +341,7 @@ fn desktop_open(cgroup_required: []const u8) void {
         exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
     }
 
-    desktop.init(client, cgroup_required);
+    desktop.init(client, cgroup_required, names_protected_user);
     if (!desktop.subscribe()) {
         desktop.deinit();
         exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
@@ -309,4 +409,95 @@ test {
     _ = @import("question.zig");
     _ = @import("state_file.zig");
     _ = @import("stdx/bounded_array.zig");
+}
+
+test names_protected_format {
+    // Formats one name, several names, and the longest possible list of 16 names of 15 bytes.
+    var buffer: [names_protected_log_length_max]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "qemu-system-x86",
+        names_protected_format(&.{"qemu-system-x86"}, &buffer),
+    );
+    try std.testing.expectEqualStrings(
+        "qemu-system-x86, Isolated Web Co",
+        names_protected_format(&.{ "qemu-system-x86", "Isolated Web Co" }, &buffer),
+    );
+    const full: [names_protected_user_max][]const u8 = @splat("123456789012345");
+    const formatted = names_protected_format(&full, &buffer);
+    try std.testing.expectEqual(names_protected_log_length_max, formatted.len);
+}
+
+test config_invalid_format {
+    // Formats invalid settings with sanitized values, including the 15-byte kernel prefix for
+    // `.name_too_long` (even when a multi-byte UTF-8 character crosses byte 15) and stripping
+    // control/escape/bidi bytes on every reason.
+    var buffer: [config_invalid_length_max]u8 = undefined;
+    var check: [config_invalid_length_max]u8 = undefined;
+
+    const firefox = config_invalid_format(.{
+        .variable = "POOMD_PROTECT",
+        .value = "firefox-developer-edition",
+        .reason = .name_too_long,
+    }, &buffer);
+    try std.testing.expectEqualStrings(
+        "POOMD_PROTECT=firefox-developer-edition is invalid: " ++
+            "longer than 15 bytes: the kernel keeps the first 15 (\"firefox-develop\")",
+        firefox,
+    );
+
+    const utf8_split = config_invalid_format(.{
+        .variable = "POOMD_PROTECT",
+        .value = "\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f",
+        .reason = .name_too_long,
+    }, &buffer);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(utf8_split));
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        utf8_split,
+        "(\"\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f\xd1\x8f?\")",
+    ));
+
+    const dirty_cases = [_]ConfigInvalid{
+        .{
+            .variable = "POOMD_PROTECT",
+            .value = "firefox\x1b[31m-developer-edition",
+            .reason = .name_too_long,
+        },
+        .{
+            .variable = "POOMD_PROTECT",
+            .value = ",foo\x1b[31m\n",
+            .reason = .name_empty,
+        },
+        .{
+            .variable = "POOMD_PROTECT",
+            .value = "n1,n2,n3,n4,n5,n6,n7,n8,n9,n10,n11,n12,n13,n14,n15,n16,\x1b[31m\xe2\x80\xae",
+            .reason = .names_too_many,
+        },
+        .{
+            .variable = "POOMD_PROTECT",
+            .value = "bad\x1bname",
+            .reason = .name_unprintable,
+        },
+        .{
+            .variable = "POOMD_LOW_PERCENT",
+            .value = "15\x1b[31m\n",
+            .reason = .not_a_number,
+        },
+    };
+    for (dirty_cases) |case| {
+        const message = config_invalid_format(case, &buffer);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(message));
+        const sanitized_length = process_scan.text_sanitize(message, &check);
+        try std.testing.expectEqualStrings(message, check[0..sanitized_length]);
+    }
+
+    // Values longer than the value buffer truncate cleanly without overflowing `buffer`.
+    const oversized: [config_invalid_value_length_max + 32]u8 = @splat('x');
+    const truncated = config_invalid_format(.{
+        .variable = "POOMD_PROTECT",
+        .value = &oversized,
+        .reason = .name_too_long,
+    }, &buffer);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(truncated));
+    try std.testing.expect(std.mem.endsWith(u8, truncated, "(\"xxxxxxxxxxxxxxx\")"));
 }

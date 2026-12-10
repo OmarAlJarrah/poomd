@@ -8,6 +8,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const Answer = @import("question.zig").Answer;
+const process_scan = @import("linux/process_scan.zig");
+
+/// The most process names POOMD_PROTECT may list beside the built-in ones.
+pub const names_protected_user_max = 16;
 
 pub const Config = struct {
     interval_ms: u32,
@@ -24,10 +28,19 @@ pub const Config = struct {
     pauses_per_episode_max: u32,
     /// How long after a notification closed unanswered poomd asks again.
     notification_repeat_ms: u32,
+    /// Process names from POOMD_PROTECT, slices into the environment, which lives as long as
+    /// poomd.
+    names_protected_user: [names_protected_user_max][]const u8,
+    names_protected_user_count: u32,
     /// For tests: when not empty, only processes whose cgroup path contains it qualify.
     cgroup_required: []const u8,
     /// For tests: answer every pause this way instead of asking.
     answer_automatic: ?Answer,
+
+    pub fn names_protected_user_slice(config: *const Config) []const []const u8 {
+        assert(config.names_protected_user_count <= names_protected_user_max);
+        return config.names_protected_user[0..config.names_protected_user_count];
+    }
 };
 
 pub const ParseOptions = struct {
@@ -48,6 +61,8 @@ pub const default = Config{
     .window_ms = 10 * std.time.ms_per_s,
     .pauses_per_episode_max = 5,
     .notification_repeat_ms = 30 * std.time.ms_per_s,
+    .names_protected_user = @splat(""),
+    .names_protected_user_count = 0,
     .cgroup_required = "",
     .answer_automatic = null,
 };
@@ -88,6 +103,10 @@ pub const Invalid = struct {
         needs_only_cgroup,
         not_kill_or_resume,
         test_build_only,
+        name_empty,
+        name_too_long,
+        name_unprintable,
+        names_too_many,
 
         pub fn text(reason: Reason) []const u8 {
             return switch (reason) {
@@ -98,6 +117,10 @@ pub const Invalid = struct {
                 .needs_only_cgroup => "only allowed with POOMD_ONLY_CGROUP",
                 .not_kill_or_resume => "neither kill nor resume",
                 .test_build_only => "only read by a build for tests, with -Dtest-switches",
+                .name_empty => "an empty name",
+                .name_too_long => "longer than 15 bytes: the kernel keeps the first 15",
+                .name_unprintable => "not printable UTF-8",
+                .names_too_many => "more than 16 names",
             };
         }
     };
@@ -122,6 +145,9 @@ comptime {
     assert(default.interval_ms < default.notification_repeat_ms);
     // A window spans one interval at least, whatever the interval.
     assert(default.window_ms >= interval_ms_max);
+    // Keep the constants matched to the numbers in Invalid.Reason.text.
+    assert(names_protected_user_max == 16);
+    assert(process_scan.name_length_max == 15);
 }
 
 /// Reads the settings from `environment`, anything with `fn get([*:0]const u8) ?[]const u8`.
@@ -135,8 +161,18 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
             };
         }
     }
+    if (environment.get("POOMD_PROTECT")) |text| {
+        config.names_protected_user_count = switch (names_protected_parse(
+            text,
+            &config.names_protected_user,
+        )) {
+            .valid => |count| count,
+            .invalid => |invalid| return .{ .invalid = invalid },
+        };
+    }
     assert(config.interval_ms >= 100);
     assert(config.available_percent_low < 100);
+    assert(config.names_protected_user_count <= names_protected_user_max);
     if (!options.test_switches) {
         inline for (.{ "POOMD_ONLY_CGROUP", "POOMD_TEST_ANSWER" }) |variable| {
             if (environment.get(variable)) |text| {
@@ -188,6 +224,49 @@ fn number_parse(
     assert(value >= setting.value_min);
     assert(value <= setting.value_max);
     return .{ .valid = value };
+}
+
+/// Parses POOMD_PROTECT's comma-separated list of process names into `names`, trimming ASCII
+/// spaces around each. An empty setting protects nothing more.
+fn names_protected_parse(
+    text: []const u8,
+    names: *[names_protected_user_max][]const u8,
+) union(enum) { valid: u32, invalid: Invalid } {
+    if (text.len == 0) return .{ .valid = 0 };
+    var entries = std.mem.splitScalar(u8, text, ',');
+    var count: u32 = 0;
+    for (0..names_protected_user_max + 1) |_| {
+        const entry = entries.next() orelse break;
+        const trimmed = std.mem.trim(u8, entry, " ");
+        if (trimmed.len == 0) {
+            return .{ .invalid = invalid_of("POOMD_PROTECT", text, .name_empty) };
+        }
+        if (count == names_protected_user_max) {
+            return .{ .invalid = invalid_of("POOMD_PROTECT", text, .names_too_many) };
+        }
+        if (trimmed.len > process_scan.name_length_max) {
+            return .{ .invalid = invalid_of("POOMD_PROTECT", trimmed, .name_too_long) };
+        }
+        if (!name_printable(trimmed)) {
+            return .{ .invalid = invalid_of("POOMD_PROTECT", trimmed, .name_unprintable) };
+        }
+        names[count] = trimmed;
+        count += 1;
+    } else unreachable;
+    assert(count > 0);
+    assert(count <= names_protected_user_max);
+    return .{ .valid = count };
+}
+
+/// Whether `name` is valid, printable UTF-8: a name that `name_sanitize` would change could never
+/// match a scanned process's name, and would protect nothing.
+fn name_printable(name: []const u8) bool {
+    assert(name.len > 0);
+    assert(name.len <= process_scan.name_length_max);
+    var sanitized: [process_scan.name_length_max]u8 = undefined;
+    const length = process_scan.name_sanitize(name, &sanitized);
+    assert(length == name.len);
+    return std.mem.eql(u8, sanitized[0..length], name);
 }
 
 /// Only the answers that act without the user: opening the monitor needs someone to look at it.
@@ -293,4 +372,123 @@ test "parse: a build for users refuses the test switches" {
         try std.testing.expectEqual(.test_build_only, result.invalid.reason);
         try std.testing.expectEqualStrings(name, result.invalid.variable);
     }
+}
+
+test "parse: POOMD_PROTECT takes valid comma-separated names and trims spaces" {
+    // Valid lists in both build modes: empty, single, spaces trimmed, spaces inside names,
+    // 15-byte names, multibyte UTF-8, a built-in name, and the full limit of 16 names.
+    inline for (.{ false, true }) |test_switches| {
+        const empty = parse(EnvironmentTest{ .variables = &.{
+            .{ .name = "POOMD_PROTECT", .value = "" },
+        } }, .{ .test_switches = test_switches });
+        try std.testing.expectEqual(0, empty.valid.names_protected_user_count);
+        try std.testing.expectEqual(0, empty.valid.names_protected_user_slice().len);
+
+        const list = parse(EnvironmentTest{ .variables = &.{
+            .{
+                .name = "POOMD_PROTECT",
+                .value = "  qemu-system-x86 , Isolated Web Co , alacritty , \xd0\xbf\xd0\xb0  ",
+            },
+        } }, .{ .test_switches = test_switches });
+        const expected = [_][]const u8{
+            "qemu-system-x86",
+            "Isolated Web Co",
+            "alacritty",
+            "\xd0\xbf\xd0\xb0",
+        };
+        const names = list.valid.names_protected_user_slice();
+        try std.testing.expectEqual(expected.len, names.len);
+        for (expected, names) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+
+    const sixteen = parse(EnvironmentTest{ .variables = &.{
+        .{
+            .name = "POOMD_PROTECT",
+            .value = "n1,n2,n3,n4,n5,n6,n7,n8,n9,n10,n11,n12,n13,n14,n15,123456789012345",
+        },
+    } }, .{ .test_switches = false });
+    const names = sixteen.valid.names_protected_user_slice();
+    try std.testing.expectEqual(names_protected_user_max, names.len);
+    try std.testing.expectEqualStrings("n1", names[0]);
+    try std.testing.expectEqualStrings("123456789012345", names[15]);
+}
+
+test "parse: POOMD_PROTECT refuses empty, too-long, unprintable and too-many names" {
+    // Each invalid class is checked at its boundary, and too-long and unprintable names report
+    // the offending trimmed entry as Invalid.value.
+    const empty_cases = [_][]const u8{
+        "a,,b",
+        ",a",
+        "a,",
+        "   ",
+        ",",
+        "a,   ,b",
+        "n1,n2,n3,n4,n5,n6,n7,n8,n9,n10,n11,n12,n13,n14,n15,n16,",
+    };
+    for (empty_cases) |value| {
+        const result = parse(EnvironmentTest{ .variables = &.{
+            .{ .name = "POOMD_PROTECT", .value = value },
+        } }, .{ .test_switches = false });
+        try std.testing.expectEqual(.name_empty, result.invalid.reason);
+        try std.testing.expectEqualStrings("POOMD_PROTECT", result.invalid.variable);
+        try std.testing.expectEqualStrings(value, result.invalid.value);
+    }
+
+    const long_cases = [_]struct { input: []const u8, offending: []const u8 }{
+        .{ .input = "1234567890123456", .offending = "1234567890123456" },
+        .{
+            .input = "qemu, firefox-developer-edition ",
+            .offending = "firefox-developer-edition",
+        },
+    };
+    for (long_cases) |case| {
+        const result = parse(EnvironmentTest{ .variables = &.{
+            .{ .name = "POOMD_PROTECT", .value = case.input },
+        } }, .{ .test_switches = false });
+        try std.testing.expectEqual(.name_too_long, result.invalid.reason);
+        try std.testing.expectEqualStrings("POOMD_PROTECT", result.invalid.variable);
+        try std.testing.expectEqualStrings(case.offending, result.invalid.value);
+    }
+
+    const unprintable_cases = [_]struct { input: []const u8, offending: []const u8 }{
+        .{ .input = "a\x00b", .offending = "a\x00b" },
+        .{ .input = "a\nb", .offending = "a\nb" },
+        .{ .input = "\t", .offending = "\t" },
+        .{ .input = " \t ", .offending = "\t" },
+        .{ .input = "a, \n ", .offending = "\n" },
+        .{ .input = "a\x7fb", .offending = "a\x7fb" },
+        .{ .input = "a\xc2\x9bb", .offending = "a\xc2\x9bb" },
+        .{ .input = "a\xe2\x80\xaeb", .offending = "a\xe2\x80\xaeb" },
+        .{ .input = "a\xe2\x80\xa8b", .offending = "a\xe2\x80\xa8b" },
+        .{ .input = "\xef\xbb\xbfa", .offending = "\xef\xbb\xbfa" },
+        .{ .input = "ok, \xff ", .offending = "\xff" },
+        .{ .input = "\xd0\xbf\xd0", .offending = "\xd0\xbf\xd0" },
+    };
+    for (unprintable_cases) |case| {
+        const result = parse(EnvironmentTest{ .variables = &.{
+            .{ .name = "POOMD_PROTECT", .value = case.input },
+        } }, .{ .test_switches = false });
+        try std.testing.expectEqual(.name_unprintable, result.invalid.reason);
+        try std.testing.expectEqualStrings("POOMD_PROTECT", result.invalid.variable);
+        try std.testing.expectEqualStrings(case.offending, result.invalid.value);
+    }
+
+    const seventeen = "n1,n2,n3,n4,n5,n6,n7,n8,n9,n10,n11,n12,n13,n14,n15,n16,n17";
+    const too_many = parse(EnvironmentTest{ .variables = &.{
+        .{ .name = "POOMD_PROTECT", .value = seventeen },
+    } }, .{ .test_switches = false });
+    try std.testing.expectEqual(.names_too_many, too_many.invalid.reason);
+    try std.testing.expectEqualStrings("POOMD_PROTECT", too_many.invalid.variable);
+    try std.testing.expectEqualStrings(seventeen, too_many.invalid.value);
+
+    try std.testing.expectEqualStrings("an empty name", Invalid.Reason.name_empty.text());
+    try std.testing.expectEqualStrings(
+        "longer than 15 bytes: the kernel keeps the first 15",
+        Invalid.Reason.name_too_long.text(),
+    );
+    try std.testing.expectEqualStrings(
+        "not printable UTF-8",
+        Invalid.Reason.name_unprintable.text(),
+    );
+    try std.testing.expectEqualStrings("more than 16 names", Invalid.Reason.names_too_many.text());
 }
