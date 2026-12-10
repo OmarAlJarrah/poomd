@@ -66,7 +66,7 @@ pub const size_length_max = length: {
 
 /// The longest formatted span in tenths of a second, at the largest u64.
 const span_length_max = length: {
-    const largest = span_tenths(std.math.maxInt(u64));
+    const largest = text_write_span_tenths(std.math.maxInt(u64));
     break :length std.fmt.comptimePrint("{d}.{d}", .{ largest.whole, largest.tenth }).len;
 };
 
@@ -108,13 +108,13 @@ pub fn text_write(subject: *const Subject, memory: ?procfs.Memory, buffers: *Buf
     const name_escaped = markup_escape(name, &buffers.name_escaped);
     const summary = std.mem.printSentinel(&buffers.summary, summary_format, .{name}, 0) catch
         unreachable;
-    const body = body_write(subject, name_escaped, memory, &buffers.body);
+    const body = text_write_body(subject, name_escaped, memory, &buffers.body);
     assert(summary.len > 0);
     assert(body.len > 0);
     return .{ .summary = summary, .body = body };
 }
 
-fn body_write(
+fn text_write_body(
     subject: *const Subject,
     name_escaped: []const u8,
     memory: ?procfs.Memory,
@@ -128,7 +128,7 @@ fn body_write(
     const first = if (subject.growth) |growth| line: {
         var growth_buffer: [size_length_max]u8 = undefined;
         const grew = size_format(growth.bytes, &growth_buffer);
-        const span = span_tenths(growth.within_ms);
+        const span = text_write_span_tenths(growth.within_ms);
         break :line std.fmt.bufPrint(buffer, line_growth_format, .{
             name_escaped, subject.process.identity.pid, grew, span.whole, span.tenth, size,
         }) catch unreachable;
@@ -140,7 +140,7 @@ fn body_write(
         var available_buffer: [size_length_max]u8 = undefined;
         const available = size_format(reading.ram_bytes_available, &available_buffer);
         const line = std.fmt.bufPrint(buffer[length..], line_memory_format, .{
-            available_percent(reading), available,
+            text_write_available_percent(reading), available,
         }) catch unreachable;
         length += line.len;
     }
@@ -201,7 +201,7 @@ fn size_gib(bytes: u64) struct { whole: u64, tenth: u64 } {
 }
 
 /// Milliseconds in tenths of a second, rounded up and at least 0.1 s so "within" stays true.
-fn span_tenths(within_ms: u64) struct { whole: u64, tenth: u64 } {
+fn text_write_span_tenths(within_ms: u64) struct { whole: u64, tenth: u64 } {
     const tenths = @max(1, @divFloor(within_ms, 100) + @intFromBool(within_ms % 100 != 0));
     const whole = @divFloor(tenths, 10);
     const tenth = tenths % 10;
@@ -211,7 +211,7 @@ fn span_tenths(within_ms: u64) struct { whole: u64, tenth: u64 } {
 }
 
 /// Available RAM as a whole percent of total RAM, rounded down.
-fn available_percent(memory: procfs.Memory) u32 {
+fn text_write_available_percent(memory: procfs.Memory) u32 {
     assert(memory.ram_bytes_total > 0);
     assert(memory.ram_bytes_available <= memory.ram_bytes_total);
     const scaled = @as(u128, memory.ram_bytes_available) * 100;
