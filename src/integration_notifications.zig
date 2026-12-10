@@ -215,7 +215,7 @@ const Server = struct {
         const reason: c_uint = closed_by_call;
         const id: c_uint = notification_id;
         const member = "NotificationClosed";
-        return sd_bus.sd_bus_emit_signal(
+        const emitted = sd_bus.sd_bus_emit_signal(
             server.bus,
             object_path,
             interface,
@@ -224,6 +224,10 @@ const Server = struct {
             id,
             reason,
         );
+        // The call is answered. A failure here returned to sd-bus would answer it a second time,
+        // with an error, so it is only logged.
+        if (emitted < 0) info("could not emit {s} for {d} (errno {d})", .{ member, id, -emitted });
+        return replied;
     }
 
     /// Answers a Notify call that is due, then schedules its press.
