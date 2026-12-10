@@ -102,6 +102,61 @@ pub fn dir_open(pid: linux.pid_t) ?linux.fd_t {
     return @intCast(opened);
 }
 
+pub const FilePrefix = struct {
+    bytes: []const u8,
+    /// True when the file filled the buffer and may hold more bytes past it.
+    truncated: bool,
+};
+
+/// Reads the beginning of `name` inside `dir_fd` into `buffer`, keeping the prefix when the file
+/// is longer than `buffer` (for /proc/PID/cmdline). Null when the file cannot be opened or read.
+pub fn file_read_prefix_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?FilePrefix {
+    assert(dir_fd >= 0);
+    assert(name[0] != '/');
+    assert(buffer.len > 0);
+
+    const opened = linux.openat(dir_fd, name, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+
+    var length: usize = 0;
+    for (0..file_reads_max) |_| {
+        if (length == buffer.len) {
+            return .{ .bytes = buffer[0..length], .truncated = true };
+        }
+        const got = linux.read(fd, buffer[length..].ptr, buffer.len - length);
+        const read_errno = linux.errno(got);
+        if (read_errno == .INTR) continue;
+        if (read_errno != .SUCCESS) return null;
+        if (got == 0) break;
+        assert(got <= buffer.len - length);
+        length += got;
+    } else return .{ .bytes = buffer[0..length], .truncated = true };
+
+    assert(length < buffer.len);
+    return .{ .bytes = buffer[0..length], .truncated = false };
+}
+
+/// Reads the symbolic link target of `name` inside `dir_fd` into `buffer` (for /proc/PID/cwd).
+/// Returns null when unreadable or when the target fills `buffer` and may have been cut short.
+pub fn readlink_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    assert(dir_fd >= 0);
+    assert(name[0] != '/');
+    assert(buffer.len > 0);
+
+    const got = linux.readlinkat(dir_fd, name, buffer.ptr, buffer.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    if (got == 0 or got >= buffer.len) return null;
+    assert(got < buffer.len);
+    return buffer[0..got];
+}
+
 fn file_read_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) FileRead {
     assert(buffer.len > 0);
     if (dir_fd == linux.AT.FDCWD) {
@@ -371,4 +426,13 @@ test "dir_open: reads cgroup, status and stat from this test's pinned /proc dire
     try std.testing.expect(cgroup_read_at(dir_fd) != null);
     try std.testing.expect(status_read_at(dir_fd) != null);
     try std.testing.expect(stat_read_at(dir_fd) != null);
+
+    // Prefix read keeps the beginning of cmdline even in a tiny buffer; readlink_at reads cwd.
+    var tiny: [4]u8 = undefined;
+    const prefix = file_read_prefix_at(dir_fd, "cmdline", &tiny).?;
+    try std.testing.expect(prefix.bytes.len > 0);
+    var cwd_buf: [linux.PATH_MAX]u8 = undefined;
+    const cwd = readlink_at(dir_fd, "cwd", &cwd_buf).?;
+    try std.testing.expect(cwd.len > 0);
+    try std.testing.expectEqual('/', cwd[0]);
 }

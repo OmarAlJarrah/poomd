@@ -92,6 +92,35 @@ pub fn admitted(filter: *const Filter, identity: process.Identity) bool {
     return entry.identity.eql(identity);
 }
 
+/// Any bytes, made valid, printable UTF-8 in `output`, a byte that is not becoming '?', which
+/// keeps the length.
+pub fn text_sanitize(raw: []const u8, output: []u8) u32 {
+    assert(output.len >= raw.len);
+    assert(raw.len <= std.math.maxInt(u32));
+    var index: usize = 0;
+    for (0..raw.len) |_| {
+        if (index == raw.len) break;
+        const length = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
+        if (length > 1 and index + length <= raw.len) {
+            const sequence = raw[index..][0..length];
+            if (std.unicode.utf8Decode(sequence)) |codepoint| {
+                if (codepoint_printable(codepoint)) {
+                    @memcpy(output[index..][0..length], sequence);
+                } else {
+                    @memset(output[index..][0..length], '?');
+                }
+                index += length;
+                continue;
+            } else |_| {}
+        }
+        const byte = raw[index];
+        output[index] = if (std.ascii.isPrint(byte)) byte else '?';
+        index += 1;
+    }
+    assert(index == raw.len);
+    return @intCast(raw.len);
+}
+
 /// The kernel's name for a process, made safe to show and to record: a byte that is not part of
 /// valid, printable UTF-8 becomes '?', which keeps the length, and no name at all becomes "?".
 /// The kernel keeps 15 bytes of a name, which may cut a character in two; and a process may name
@@ -102,28 +131,9 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
         name[0] = '?';
         return 1;
     }
-    var index: usize = 0;
-    for (0..raw.len) |_| {
-        if (index == raw.len) break;
-        const length = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
-        if (length > 1 and index + length <= raw.len) {
-            const sequence = raw[index..][0..length];
-            if (std.unicode.utf8Decode(sequence)) |codepoint| {
-                if (codepoint_printable(codepoint)) {
-                    @memcpy(name[index..][0..length], sequence);
-                } else {
-                    @memset(name[index..][0..length], '?');
-                }
-                index += length;
-                continue;
-            } else |_| {}
-        }
-        const byte = raw[index];
-        name[index] = if (std.ascii.isPrint(byte)) byte else '?';
-        index += 1;
-    }
-    assert(index == raw.len);
-    return @intCast(raw.len);
+    const length = text_sanitize(raw, name);
+    assert(length == raw.len);
+    return @intCast(length);
 }
 
 /// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal:
@@ -216,7 +226,7 @@ fn process_read(filter: *const Filter, pid: linux.pid_t, entry: *Process) ?proce
 /// The cgroup v2 path in `cgroup_file`, the "0::" line of /proc/PID/cgroup, or null when none.
 /// It is the file's only line where cgroup v2 alone is mounted, and one of several on a hybrid
 /// system.
-fn cgroup_v2_path(cgroup_file: []const u8) ?[]const u8 {
+pub fn cgroup_v2_path(cgroup_file: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, cgroup_file, '\n');
     for (0..cgroup_lines_max) |_| {
         const line = lines.next() orelse return null;
@@ -294,6 +304,13 @@ test name_sanitize {
         try std.testing.expectEqualStrings(case.name, name[0..length]);
         try std.testing.expect(std.unicode.utf8ValidateSlice(name[0..length]));
     }
+
+    // text_sanitize preserves empty input and handles text longer than a kernel process name.
+    var text_out: [32]u8 = undefined;
+    try std.testing.expectEqual(0, text_sanitize("", &text_out));
+    const long_raw = "cmd\x00--flag\xc2\x9b\xe2\x80\xae\xe2\x80\xa8ok";
+    const long_len = text_sanitize(long_raw, &text_out);
+    try std.testing.expectEqualStrings("cmd?--flag????????ok", text_out[0..long_len]);
 }
 
 var test_scan_table: [4096]Process = undefined;
