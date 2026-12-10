@@ -4,8 +4,10 @@
 //! answered Notify. It answers Notify `reply_delay_ms` late, which may be longer than any call's
 //! timeout, to show that poomd waits for no reply.
 //!
-//! It never takes the name from a server that owns it, so on a desktop's own bus it stops at once:
-//! point DBUS_SESSION_BUS_ADDRESS at a private bus first.
+//! It never takes the name from a server that owns it, so on a desktop's own bus it stops at once
+//! while the desktop's server runs. It cannot tell that bus from a private one while the server is
+//! down, or not yet started by D-Bus activation: point DBUS_SESSION_BUS_ADDRESS at a private bus
+//! first.
 
 const std = @import("std");
 const assert = std.debug.assert;
