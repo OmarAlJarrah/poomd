@@ -91,7 +91,7 @@ paused. Stopping poomd leaves them paused; starting it again asks about them.
 
 - it cannot lock its memory: unlocked, it could be swapped out exactly when memory runs out. A
   notification tells you, and the journal says why. A user unit may lock 8 MiB; poomd needs
-  about 5.9.
+  about 5.9, its `VmSize` at commit 82ef8fc.
 - there is no session bus or notification server: it asks before it acts, so it needs one.
 - a setting is invalid.
 
