@@ -6,7 +6,8 @@
 //! Zig compiles only what a build reaches, so tidy also checks that main.zig's test block imports
 //! every file, or a file left out would lose its tests without a word, and that code names every
 //! function, or one nothing names would never even be type-checked. Its second test holds each
-//! rule to the line that breaks it on purpose in testdata/tidy-planted.zig.
+//! rule to a violation planted on purpose, in testdata/tidy-planted.zig or, for the two that file
+//! does not hold, in the test itself.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -39,7 +40,7 @@ const allocation_markers = [_][]const u8{
 
 const assertion_marker = "assert" ++ "(";
 
-/// The file that breaks each `Rule` on purpose.
+/// The file that breaks tidy's rules on purpose, but for the two plants the test adds itself.
 const plant_path = "testdata/tidy-planted.zig";
 /// The functions that no code names, since what runs them calls them: the program's entry point,
 /// and the build runner's.
@@ -48,8 +49,8 @@ const functions_called_unnamed = [_][]const u8{ "main", "build" };
 const plant_marker = "draws: ";
 const findings_max = 16;
 
-/// The rules tidy checks. `testdata/tidy-planted.zig` breaks each on purpose, so that a rule
-/// that stopped recognizing anything fails its test instead of passing a clean tree.
+/// The rules tidy checks. Each has a plant, a violation its second test must find, so that a
+/// rule that stopped recognizing anything fails that test instead of passing a clean tree.
 const Rule = enum {
     file_name,
     file_utf8,
@@ -354,15 +355,16 @@ test "tidy: TigerStyle's mechanical rules hold" {
 }
 
 test "tidy: each rule draws the finding planted for it, and no other" {
-    // A rule that stopped recognizing anything would leave the tree clean, and pass. So the plant
-    // file breaks each rule on purpose, on a line that names the finding it must draw, and tidy
-    // must find exactly those.
+    // A rule that stopped recognizing anything would leave the tree clean, and pass. So each rule
+    // is broken on purpose, most on a line of the plant file that names the finding it must draw,
+    // and tidy must find exactly those.
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const limit = std.Io.Limit.limited(file_bytes_max);
     const plants = try std.Io.Dir.cwd().readFileAlloc(io, plant_path, gpa, limit);
     defer gpa.free(plants);
-    // Git keeps the plant file valid UTF-8, so the line that is not is added here.
+    // The plant file stays valid UTF-8, as every file of the repository does, so the line that
+    // is not is added here.
     const text = try std.mem.concat(gpa, u8, &.{ plants, "// \xff draws: file_utf8\n" });
     defer gpa.free(text);
 
@@ -378,7 +380,7 @@ test "tidy: each rule draws the finding planted for it, and no other" {
     function_called_check(&totals);
 
     // The file as a whole draws three: its name has a hyphen, main.zig's text is empty here, and
-    // its one long function holds no assertion.
+    // its one long function holds one assertion where two are due.
     var planted = Findings.empty;
     planted.add(.{ .line_number = 0, .rule = .file_name });
     planted.add(.{ .line_number = 0, .rule = .file_imported });

@@ -42,7 +42,7 @@ Small blocks, each with one job and its own tests.
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
-| `testdata/tidy-planted.zig` | Each of tidy's rules broken once, for tidy's own test. Nothing compiles it. |
+| `testdata/tidy-planted.zig` | Tidy's rules broken on purpose, for tidy's own test. Nothing compiles it. |
 
 ## Behaviour is injected as functions
 
@@ -153,9 +153,12 @@ When tidy is wrong, fix tidy, with a test for the case it missed; do not work ar
 
 A rule that recognizes nothing leaves a clean tree clean, and passes. So each rule, a value of
 tidy's `Rule`, has a plant in `testdata/tidy-planted.zig`: a line that breaks it on purpose and
-ends by naming the finding it must draw (`draws: line_columns`). Tidy's test holds it to exactly
-those findings, and fails on a rule with no plant: a new rule comes with one. No comment in the
-code exempts a line from a rule; an exception is a change to tidy, with its reason beside it.
+ends by naming the finding it must draw (`draws: line_columns`). A rule about a whole file draws
+its finding at line 0, which the test names itself, and the test adds the two plants the file
+does not hold: a line that is not UTF-8, and a main.zig that imports nothing. Tidy's test holds
+it to exactly those findings, and fails on a rule with no plant: a new rule comes with one. No
+comment in the code exempts a line from a rule; an exception is a change to tidy, with its
+reason beside it.
 
 ### Enforced by review
 
@@ -241,14 +244,17 @@ without one fills RAM at gigabytes a second. Where systemd-oomd runs, it then ki
 terminal application the test runs in, every window of it; where it does not, the desktop
 freezes until the kernel's OOM killer acts.
 
-1. Build for tests, `zig build -Doptimize=ReleaseSafe -Dtest-switches=true`, and the tools,
-   `zig build integration`, each with a `--prefix` in a scratch directory.
+1. Build for tests, `zig build -Doptimize=ReleaseSafe -Dtest-switches=true --prefix $DIR`, and
+   the tools, `zig build integration --prefix $DIR`, with `$DIR` a scratch directory. Put
+   `$DIR/bin` first on `PATH`: the steps below name the programs without a directory.
 2. Start a private bus, `dbus-daemon --session --address=unix:path=$DIR/bus`, and wait for its
    socket. On it, run the stand-in notification server, `integration-notifications KEY
    REPLY_DELAY_MS PRESS_AFTER_MS`: it owns `org.freedesktop.Notifications`, answers each Notify
    `REPLY_DELAY_MS` late, and presses `KEY` (`kill`, `resume`, or `none` for no press)
-   `PRESS_AFTER_MS` later. It will not take the name on the desktop's own bus. Only the name's
-   owner can press a button: `busctl emit` from another connection is ignored, which is the point.
+   `PRESS_AFTER_MS` later. It never takes the name from a server that owns it, as the desktop's
+   does while it runs, but it cannot tell the desktop's bus with that server down from a private
+   one. Only the name's owner can press a button: `busctl emit` from another connection is
+   ignored, which is the point.
 3. Run the grower in a capped scope whose name contains `probe-poomd`:
    `systemd-run --user --scope --slice=app.slice --unit=probe-poomd-1 -p MemoryMax=3G -p MemorySwapMax=0 integration-grower 100 200 2048`,
    which takes 100 MiB every 0.2 s up to 2 GiB, then holds. It refuses to run unless its cgroup

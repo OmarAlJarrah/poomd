@@ -13,6 +13,23 @@ const linux = std.os.linux;
 const clock = @import("linux/clock.zig");
 const procfs = @import("linux/procfs.zig");
 
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const plan = plan_parse(init.args.vector) orelse {
+        std.debug.print(usage, .{});
+        return @backingInt(Exit.usage);
+    };
+    if (!cgroup_capped()) {
+        std.debug.print("integration-grower: refusing to run: its cgroup must set both " ++
+            "memory.max and memory.swap.max\n", .{});
+        return @backingInt(Exit.uncapped);
+    }
+    assert(plan.step_mib <= plan.total_mib);
+    if (!grow(plan)) return @backingInt(Exit.memory_refused);
+    std.debug.print("integration-grower: holding {d} MiB\n", .{plan.total_mib});
+    for (0..hold_ms / interval_ms_max) |_| clock.sleep_ms(interval_ms_max);
+    return @backingInt(Exit.grown);
+}
+
 const usage =
     \\usage: integration-grower STEP_MIB INTERVAL_MS TOTAL_MIB
     \\Takes STEP_MIB of memory every INTERVAL_MS until it holds TOTAL_MIB, then holds it.
@@ -31,8 +48,11 @@ const hold_ms = 60 * 60 * std.time.ms_per_s;
 /// The smallest page on Linux: a byte written every this many makes every page resident, whatever
 /// the page size.
 const touch_stride_bytes = 4096;
-/// "/sys/fs/cgroup", a cgroup path as long as /proc/PID/cgroup can hold, and a file's name.
-const cgroup_file_path_max = 8 * 1024 + 64;
+/// "/sys/fs/cgroup", the cgroup's path and a file's name, with the terminating zero: the kernel
+/// opens no longer path, so a cgroup whose file does not fit could not be read anyway.
+const cgroup_file_path_max = std.os.linux.PATH_MAX;
+/// A limit file holds "max" or a number of bytes, at most the widest u64, and a newline.
+const limit_text_max = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u64)}).len;
 
 const Plan = struct {
     step_mib: u32,
@@ -51,23 +71,6 @@ comptime {
     assert(interval_ms_max * (hold_ms / interval_ms_max) == hold_ms);
     assert(step_mib_max <= total_mib_max);
     assert(mib % touch_stride_bytes == 0);
-}
-
-pub fn main(init: std.process.Init.Minimal) u8 {
-    const plan = plan_parse(init.args.vector) orelse {
-        std.debug.print(usage, .{});
-        return @backingInt(Exit.usage);
-    };
-    if (!cgroup_capped()) {
-        std.debug.print("integration-grower: refusing to run: its cgroup must set both " ++
-            "memory.max and memory.swap.max\n", .{});
-        return @backingInt(Exit.uncapped);
-    }
-    assert(plan.step_mib <= plan.total_mib);
-    if (!grow(plan)) return @backingInt(Exit.memory_refused);
-    std.debug.print("integration-grower: holding {d} MiB\n", .{plan.total_mib});
-    for (0..hold_ms / interval_ms_max) |_| clock.sleep_ms(interval_ms_max);
-    return @backingInt(Exit.grown);
 }
 
 /// The plan its arguments give, or null when one is missing, zero or too large.
@@ -99,8 +102,8 @@ fn grow(plan: Plan) bool {
     assert(plan.step_mib <= plan.total_mib);
     var taken_mib: u32 = 0;
     for (0..total_mib_max) |_| {
-        if (taken_mib == plan.total_mib) break;
         const step_mib = @min(plan.step_mib, plan.total_mib - taken_mib);
+        assert(step_mib > 0);
         if (!memory_take(step_mib)) {
             std.debug.print("integration-grower: refused {d} MiB at {d}\n", .{
                 step_mib,
@@ -110,8 +113,9 @@ fn grow(plan: Plan) bool {
         }
         taken_mib += step_mib;
         std.debug.print("integration-grower: {d} MiB\n", .{taken_mib});
+        if (taken_mib == plan.total_mib) break;
         clock.sleep_ms(plan.interval_ms);
-    } else unreachable; // A step takes 1 MiB at least.
+    } else unreachable; // A step takes 1 MiB at least, so total_mib_max steps take any plan.
     assert(taken_mib == plan.total_mib);
     return true;
 }
@@ -165,7 +169,8 @@ fn cgroup_path(text: []const u8) ?[]const u8 {
 fn cgroup_limit_set(path: []const u8, comptime name: []const u8) bool {
     assert(path[0] == '/');
     var path_buffer: [cgroup_file_path_max]u8 = undefined;
-    var file_buffer: [64]u8 = undefined;
+    // A byte to spare, by which file_read sees that it read the file whole.
+    var file_buffer: [limit_text_max + 1]u8 = undefined;
     const format = "/sys/fs/cgroup{s}/" ++ name;
     const file_path = std.mem.printSentinel(&path_buffer, format, .{path}, 0) catch return false;
     assert(file_path.len < path_buffer.len);
@@ -174,9 +179,9 @@ fn cgroup_limit_set(path: []const u8, comptime name: []const u8) bool {
     return limit_set(text);
 }
 
-/// Whether a cgroup limit file holds a limit: a number, not "max".
+/// Whether a cgroup limit file holds a limit: a number, not "max". The text is input, so anything
+/// else, a second line included, is no limit.
 fn limit_set(text: []const u8) bool {
-    assert(std.mem.count(u8, text, "\n") <= 1); // A limit file holds one line.
     const value = std.mem.trimEnd(u8, text, "\n");
     if (value.len == 0) return false;
     if (std.mem.eql(u8, value, "max")) return false;
@@ -217,4 +222,5 @@ test limit_set {
     try std.testing.expect(!limit_set("max\n"));
     try std.testing.expect(!limit_set("\n"));
     try std.testing.expect(!limit_set("12 MiB\n"));
+    try std.testing.expect(!limit_set("1\n2\n"));
 }
