@@ -1,0 +1,589 @@
+//! The daemon's decisions over time: when to pause, what to ask, what each answer does, and what
+//! to do when a process or the notification server changes under it.
+//!
+//! It acts on the world only through its effects: functions passed at compile time, each taking
+//! the context it acts in. desktop.zig passes the real system's, daemon_test.zig a simulated
+//! one's. Each is a direct call, and a function of the wrong type fails the build.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const BoundedArrayType = @import("stdx/bounded_array.zig").BoundedArrayType;
+const Answer = @import("question.zig").Answer;
+const size_gib = @import("question.zig").size_gib;
+const Config = @import("config.zig").Config;
+const Event = @import("event.zig").Event;
+const log = @import("log.zig");
+const policy = @import("policy.zig");
+const process = @import("linux/process.zig");
+const procfs = @import("linux/procfs.zig");
+const Process = @import("linux/process_scan.zig").Process;
+const state_file = @import("state_file.zig");
+
+const Identity = process.Identity;
+
+pub fn EffectsType(comptime Context: type) type {
+    return struct {
+        memory_read: fn (context: *Context) ?procfs.Memory,
+        /// Fills the table with the running processes that qualify, and returns how many.
+        processes_scan: fn (context: *Context, table: []Process) u32,
+        process_state: fn (context: *Context, identity: Identity) process.State,
+        /// Whether the process qualifies whatever its state: for one restored from the state file.
+        process_admitted: fn (context: *Context, identity: Identity) bool,
+        process_signal: fn (context: *Context, identity: Identity, signal: process.Signal) bool,
+        /// Sends the question about a paused process. Returns the request, which a `notify_reply`
+        /// event names later, or null when the question could not be sent.
+        question_send: fn (context: *Context, subject: *const Process) ?u64,
+        question_close: fn (context: *Context, notification_id: u32) void,
+        monitor_open: fn (context: *Context) void,
+    };
+}
+
+pub const Limits = struct {
+    processes_max: u32,
+    pauses_max: u32,
+    spared_max: u32,
+};
+
+/// The span over which growth and falls add up: `Config.window_ms`.
+pub const Window = struct {
+    start_ms: u64,
+    /// The most RAM available plus swap free seen since the window started.
+    free_bytes_peak: u64,
+};
+
+/// RAM available at a check, for the rate at which it falls.
+pub const Reading = struct {
+    available_bytes: u64,
+    ms: u64,
+};
+
+pub const Pause = struct {
+    process: Process,
+    /// The notification on screen, or 0 for none.
+    notification_id: u32,
+    /// The question on its way, or 0 for none.
+    request: u64,
+    /// When to ask, if no notification is on screen or on its way.
+    ask_due_ms: u64,
+    /// Whether the process was seen stopped, after which running again means someone resumed it.
+    stopped_seen: bool,
+};
+
+pub fn DaemonType(
+    comptime Context: type,
+    comptime effects: EffectsType(Context),
+    comptime limits: Limits,
+) type {
+    comptime assert(limits.processes_max > 0);
+    comptime assert(limits.pauses_max > 0);
+    comptime assert(limits.spared_max > 0);
+
+    return struct {
+        context: *Context,
+        config: Config,
+        tables: [2][limits.processes_max]Process,
+        /// For each process of a table: its size when the window started, or when a scan first
+        /// saw it since.
+        sizes_bytes_start: [2][limits.processes_max]u64,
+        table_counts: [2]u32,
+        /// The table the next scan fills; the other holds the scan before it.
+        table_next: u1,
+        /// Null while memory is far from low, when poomd does not scan.
+        window: ?Window,
+        reading_last: ?Reading,
+        pauses: BoundedArrayType(Pause, limits.pauses_max),
+        /// The processes the user resumed, never to be paused again; the oldest goes first.
+        spared: BoundedArrayType(Identity, limits.spared_max),
+        episode_pause_count: u32,
+        /// Whether pauses or spared changed since the state file was last written.
+        state_dirty: bool,
+
+        const Daemon = @This();
+
+        pub const records_max = limits.pauses_max + limits.spared_max;
+
+        pub fn init(daemon: *Daemon, context: *Context, config: *const Config) void {
+            assert(config.pauses_per_episode_max > 0);
+            assert(config.pauses_per_episode_max <= limits.pauses_max);
+            daemon.* = .{
+                .context = context,
+                .config = config.*,
+                .tables = undefined,
+                .sizes_bytes_start = undefined,
+                .table_counts = .{ 0, 0 },
+                .table_next = 0,
+                .window = null,
+                .reading_last = null,
+                .pauses = .empty,
+                .spared = .empty,
+                .episode_pause_count = 0,
+                .state_dirty = false,
+            };
+        }
+
+        /// Takes back what the state file recorded before a restart. The pauses go first,
+        /// whatever the order of the lines: a process listed both ways is still stopped, and a
+        /// pause is what asks about it.
+        pub fn restore(daemon: *Daemon, records: []const state_file.Record) void {
+            assert(daemon.pauses.count == 0);
+            assert(daemon.spared.count == 0);
+            for (records) |*record| {
+                switch (record.*) {
+                    .paused => |paused| {
+                        daemon.pause_restore(&paused.process, paused.notification_id);
+                    },
+                    .spared => {},
+                }
+            }
+            for (records) |*record| {
+                switch (record.*) {
+                    .paused => {},
+                    .spared => |identity| daemon.spare_restore(identity),
+                }
+            }
+            daemon.state_dirty = true; // Drops what is gone from the file.
+        }
+
+        /// What the state file records: the pauses, then the spared processes.
+        pub fn records_write(daemon: *const Daemon, records: []state_file.Record) u32 {
+            assert(records.len >= records_max);
+            var count: u32 = 0;
+            for (daemon.pauses.slice()) |*pause| {
+                records[count] = .{ .paused = .{
+                    .process = pause.process,
+                    .notification_id = pause.notification_id,
+                } };
+                count += 1;
+            }
+            for (daemon.spared.slice()) |identity| {
+                records[count] = .{ .spared = identity };
+                count += 1;
+            }
+            assert(count <= records_max);
+            return count;
+        }
+
+        /// One step: the events since the last step first, then memory, then the pauses.
+        pub fn tick(daemon: *Daemon, events: []const Event, now_ms: u64) void {
+            assert(daemon.episode_pause_count <= daemon.config.pauses_per_episode_max);
+            for (events) |*event| daemon.event_apply(event, now_ms);
+            daemon.check(now_ms);
+            daemon.pauses_tend(now_ms);
+            assert(daemon.episode_pause_count <= daemon.config.pauses_per_episode_max);
+        }
+
+        fn event_apply(daemon: *Daemon, event: *const Event, now_ms: u64) void {
+            switch (event.*) {
+                .notify_reply => |reply| {
+                    assert(reply.request > 0);
+                    const index = daemon.pause_find_request(reply.request) orelse {
+                        // Answered, or gone, while the question was on its way.
+                        const notification_id = reply.notification_id orelse return;
+                        effects.question_close(daemon.context, notification_id);
+                        return;
+                    };
+                    const pause = daemon.pauses.get(index);
+                    assert(pause.request == reply.request);
+                    pause.request = 0;
+                    if (reply.notification_id) |notification_id| {
+                        pause.notification_id = notification_id;
+                        // Recorded, so that a restart closes the notification it can no longer
+                        // act on.
+                        daemon.state_dirty = true;
+                        log.info("asked about {s} (PID {d}) in notification {d}", .{
+                            pause.process.name_slice(), pause.process.identity.pid, notification_id,
+                        });
+                    } else {
+                        pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                        log.info("the notification server refused the question about {s}", .{
+                            pause.process.name_slice(),
+                        });
+                    }
+                },
+                .action => |action| {
+                    const index = daemon.pause_find_notification(action.notification_id) orelse
+                        return;
+                    daemon.answer_apply(index, action.answer, now_ms);
+                },
+                .closed => |closed| {
+                    // An action closes its notification too, and its event came first.
+                    const index = daemon.pause_find_notification(closed.notification_id) orelse
+                        return;
+                    const pause = daemon.pauses.get(index);
+                    pause.notification_id = 0;
+                    pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                    daemon.state_dirty = true;
+                },
+                .server_change => {
+                    for (daemon.pauses.slice_mutable()) |*pause| {
+                        pause.notification_id = 0;
+                        pause.request = 0;
+                        pause.ask_due_ms = now_ms;
+                    }
+                    daemon.state_dirty = true;
+                },
+            }
+        }
+
+        /// Reads memory, scans when it is near low, and pauses the biggest growers when it is
+        /// low and falling.
+        fn check(daemon: *Daemon, now_ms: u64) void {
+            const memory = effects.memory_read(daemon.context) orelse {
+                log.info("could not read /proc/meminfo", .{});
+                return;
+            };
+            const free_bytes = memory.ram_bytes_available + memory.swap_bytes_free;
+            const assessment = policy.memory_assess(.{
+                .memory = memory,
+                .available_bytes_next = daemon.available_project(memory, now_ms),
+                .free_bytes_peak = if (daemon.window) |window| window.free_bytes_peak else null,
+                .available_percent_low = daemon.config.available_percent_low,
+                .fall_bytes_min = daemon.config.fall_bytes_min,
+            });
+            daemon.reading_last = .{ .available_bytes = memory.ram_bytes_available, .ms = now_ms };
+            if (!assessment.low) daemon.episode_pause_count = 0;
+            if (!assessment.near) {
+                // Far from low: no scan, so no history for a later one to compare with.
+                daemon.window = null;
+                daemon.table_counts = .{ 0, 0 };
+                return;
+            }
+
+            const current_index = daemon.scan();
+            const window = if (daemon.window) |*window| window else {
+                daemon.window_start(current_index, free_bytes, now_ms);
+                return;
+            };
+            assert(now_ms >= window.start_ms);
+            window.free_bytes_peak = @max(window.free_bytes_peak, free_bytes);
+            var paused_count: u32 = 0;
+            if (assessment.low and assessment.falling) {
+                paused_count = daemon.growers_pause(current_index, now_ms);
+            }
+            // After a pause, what the paused processes took is no longer a fall to act on.
+            if (paused_count > 0 or now_ms - window.start_ms >= daemon.config.window_ms) {
+                daemon.window_start(current_index, free_bytes, now_ms);
+            }
+        }
+
+        /// RAM available at the next check, at the rate it fell since the last.
+        fn available_project(daemon: *const Daemon, memory: procfs.Memory, now_ms: u64) u64 {
+            const last = daemon.reading_last orelse return memory.ram_bytes_available;
+            assert(now_ms >= last.ms);
+            return policy.available_project(.{
+                .available_bytes = memory.ram_bytes_available,
+                .available_bytes_last = last.available_bytes,
+                .elapsed_ms = now_ms - last.ms,
+                .interval_ms = daemon.config.interval_ms,
+            });
+        }
+
+        /// Scans into the next table, sorted by PID, with the sizes each process started the
+        /// window at, and makes it the current one. Returns its index.
+        fn scan(daemon: *Daemon) u1 {
+            const current_index = daemon.table_next;
+            const previous_index = 1 - current_index;
+            const table = &daemon.tables[current_index];
+            const count = effects.processes_scan(daemon.context, table);
+            assert(count <= limits.processes_max);
+            std.mem.sort(Process, table[0..count], {}, policy.process_less);
+            const previous_count = daemon.table_counts[previous_index];
+            const previous_sizes = &daemon.sizes_bytes_start[previous_index];
+            policy.sizes_carry(.{
+                .current = table[0..count],
+                .previous = daemon.tables[previous_index][0..previous_count],
+                .previous_sizes_bytes_start = previous_sizes[0..previous_count],
+                .sizes_bytes_start = daemon.sizes_bytes_start[current_index][0..count],
+            });
+            daemon.table_counts[current_index] = count;
+            daemon.table_next = previous_index;
+            assert(daemon.table_next != current_index);
+            return current_index;
+        }
+
+        /// Starts the window at this check: growth and falls add up from here.
+        fn window_start(daemon: *Daemon, current_index: u1, free_bytes: u64, now_ms: u64) void {
+            const count = daemon.table_counts[current_index];
+            for (
+                daemon.tables[current_index][0..count],
+                daemon.sizes_bytes_start[current_index][0..count],
+            ) |*entry, *size_bytes_start| {
+                size_bytes_start.* = entry.size_bytes;
+            }
+            daemon.window = .{ .start_ms = now_ms, .free_bytes_peak = free_bytes };
+        }
+
+        /// Pauses the biggest grower in the window, and with it every other that grew at least
+        /// half as much, as far as the episode allows. Returns how many it paused.
+        fn growers_pause(daemon: *Daemon, current_index: u1, now_ms: u64) u32 {
+            const episode_left = daemon.config.pauses_per_episode_max - daemon.episode_pause_count;
+            if (episode_left == 0) return 0;
+            assert(episode_left <= limits.pauses_max);
+
+            var paused: [limits.pauses_max]Identity = undefined;
+            for (daemon.pauses.slice(), 0..) |*pause, index| {
+                paused[index] = pause.process.identity;
+            }
+            const count = daemon.table_counts[current_index];
+            const current = daemon.tables[current_index][0..count];
+            var growers: [limits.pauses_max]u32 = undefined;
+            const growers_count = policy.growers_find(.{
+                .processes = current,
+                .sizes_bytes_start = daemon.sizes_bytes_start[current_index][0..count],
+                .spared = daemon.spared.slice(),
+                .paused = paused[0..daemon.pauses.count],
+                .growth_bytes_min = daemon.config.growth_bytes_min,
+            }, growers[0..episode_left]);
+            var paused_count: u32 = 0;
+            for (growers[0..growers_count]) |grower| {
+                const subject = &current[grower];
+                if (daemon.pauses.full()) {
+                    log.info("not pausing {s} (PID {d}): {d} processes are paused already", .{
+                        subject.name_slice(), subject.identity.pid, limits.pauses_max,
+                    });
+                    break;
+                }
+                if (daemon.pause_add(subject, now_ms)) paused_count += 1;
+            }
+            assert(paused_count <= episode_left);
+            daemon.episode_pause_count += paused_count;
+            if (daemon.episode_pause_count == daemon.config.pauses_per_episode_max) {
+                log.info("paused {d} processes since memory ran low; no more until it recovers", .{
+                    daemon.episode_pause_count,
+                });
+            }
+            return paused_count;
+        }
+
+        fn pause_add(daemon: *Daemon, subject: *const Process, now_ms: u64) bool {
+            assert(subject.identity.pid > 0);
+            assert(!daemon.pauses.full());
+            if (!effects.process_signal(daemon.context, subject.identity, .stop)) return false;
+            daemon.pauses.push(.{
+                .process = subject.*,
+                .notification_id = 0,
+                .request = 0,
+                .ask_due_ms = now_ms,
+                .stopped_seen = false,
+            });
+            daemon.state_dirty = true;
+            const size = size_gib(subject.size_bytes);
+            log.info("paused {s} (PID {d}, {d}.{d} GiB), growing as memory ran low", .{
+                subject.name_slice(), subject.identity.pid, size.whole, size.tenth,
+            });
+            return true;
+        }
+
+        /// Forgets the processes that are gone or that someone resumed, and asks about the rest
+        /// when it is time. It walks backwards, since ending a pause moves the last one into its
+        /// place.
+        fn pauses_tend(daemon: *Daemon, now_ms: u64) void {
+            var index = daemon.pauses.count;
+            while (index > 0) {
+                index -= 1;
+                // Ending a pause takes only this entry, or moves a later one into its place.
+                assert(index < daemon.pauses.count);
+                const pause = daemon.pauses.get(index);
+                const identity = pause.process.identity;
+                switch (effects.process_state(daemon.context, identity)) {
+                    .gone => {
+                        log.info("{s} (PID {d}) is gone", .{
+                            pause.process.name_slice(), identity.pid,
+                        });
+                        daemon.pause_end(index);
+                        continue;
+                    },
+                    .stopped => pause.stopped_seen = true,
+                    .running => {
+                        if (pause.stopped_seen) {
+                            log.info("{s} (PID {d}) was resumed elsewhere; sparing it", .{
+                                pause.process.name_slice(), identity.pid,
+                            });
+                            daemon.spare(identity);
+                            daemon.pause_end(index);
+                            continue;
+                        }
+                        // Never seen stopped: the stop is still on its way, or a SIGCONT
+                        // cancelled it before it took effect. Sending it again does no harm in
+                        // the first case and keeps the pause in the second. A process that is
+                        // gone by now is found so at the next tick.
+                        _ = effects.process_signal(daemon.context, identity, .stop);
+                    },
+                }
+                if (pause.notification_id != 0) continue;
+                if (pause.request != 0) continue;
+                if (now_ms < pause.ask_due_ms) continue;
+                if (daemon.config.answer_automatic) |answer| {
+                    daemon.answer_apply(index, answer, now_ms);
+                } else {
+                    daemon.ask(index, now_ms);
+                }
+            }
+            assert(index == 0);
+        }
+
+        fn answer_apply(daemon: *Daemon, index: u32, answer: Answer, now_ms: u64) void {
+            assert(index < daemon.pauses.count);
+            const pause = daemon.pauses.get(index);
+            // An answer comes from a notification on screen, or from the settings when none is.
+            assert(pause.request == 0);
+            const identity = pause.process.identity;
+            const name = pause.process.name_slice();
+            switch (answer) {
+                .kill => {
+                    if (!effects.process_signal(daemon.context, identity, .kill)) {
+                        daemon.signal_failed(index, now_ms);
+                        return;
+                    }
+                    log.info("killed {s} (PID {d}) as asked", .{ name, identity.pid });
+                    daemon.pause_end(index);
+                    assert(!policy.identities_contain(daemon.spared.slice(), identity));
+                },
+                .@"resume" => {
+                    if (!effects.process_signal(daemon.context, identity, .@"resume")) {
+                        daemon.signal_failed(index, now_ms);
+                        return;
+                    }
+                    log.info("resumed {s} (PID {d}) as asked; sparing it", .{
+                        name, identity.pid,
+                    });
+                    daemon.spare(identity);
+                    daemon.pause_end(index);
+                    assert(daemon.pause_find_identity(identity) == null);
+                },
+                .monitor => {
+                    effects.monitor_open(daemon.context);
+                    daemon.ask_later(index, now_ms);
+                    assert(daemon.pause_find_identity(identity) == index); // Still paused.
+                },
+            }
+        }
+
+        /// The signal an answer asked for could not be sent. A process that is gone ends its
+        /// pause; one that is still there stays paused, rather than be forgotten while stopped,
+        /// and is asked about again.
+        fn signal_failed(daemon: *Daemon, index: u32, now_ms: u64) void {
+            const pause = daemon.pauses.get(index);
+            const identity = pause.process.identity;
+            if (effects.process_state(daemon.context, identity) == .gone) {
+                log.info("{s} (PID {d}) is gone", .{ pause.process.name_slice(), identity.pid });
+                daemon.pause_end(index);
+                return;
+            }
+            log.info("could not signal {s} (PID {d}); asking again later", .{
+                pause.process.name_slice(), identity.pid,
+            });
+            daemon.ask_later(index, now_ms);
+            assert(daemon.pause_find_identity(identity) == index);
+        }
+
+        /// Takes the question off the screen, to ask it again after the repeat interval.
+        fn ask_later(daemon: *Daemon, index: u32, now_ms: u64) void {
+            const pause = daemon.pauses.get(index);
+            assert(pause.request == 0);
+            if (pause.notification_id != 0) {
+                effects.question_close(daemon.context, pause.notification_id);
+                pause.notification_id = 0;
+                daemon.state_dirty = true;
+            }
+            pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+            assert(pause.ask_due_ms > now_ms);
+        }
+
+        fn ask(daemon: *Daemon, index: u32, now_ms: u64) void {
+            const pause = daemon.pauses.get(index);
+            assert(pause.notification_id == 0);
+            assert(pause.request == 0);
+            if (effects.question_send(daemon.context, &pause.process)) |request| {
+                assert(request > 0);
+                pause.request = request;
+            } else {
+                pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
+                log.info("could not ask about {s}; asking again later", .{
+                    pause.process.name_slice(),
+                });
+            }
+        }
+
+        /// Removes a pause, and its notification from the screen.
+        fn pause_end(daemon: *Daemon, index: u32) void {
+            const pause = daemon.pauses.swap_remove(index);
+            if (pause.notification_id != 0) {
+                effects.question_close(daemon.context, pause.notification_id);
+            }
+            daemon.state_dirty = true;
+            assert(daemon.pause_find_identity(pause.process.identity) == null);
+        }
+
+        fn pause_restore(daemon: *Daemon, subject: *const Process, notification_id: u32) void {
+            assert(subject.identity.pid > 0);
+            // The file is poomd's own, but a stale or edited one must not take it past its filter,
+            // which never admits poomd itself.
+            if (!effects.process_admitted(daemon.context, subject.identity)) return;
+            if (daemon.pause_find_identity(subject.identity) != null) return; // Listed twice.
+            // The notification belonged to the previous run, which can no longer act on it.
+            if (notification_id != 0) effects.question_close(daemon.context, notification_id);
+            switch (effects.process_state(daemon.context, subject.identity)) {
+                .gone => {},
+                .running => daemon.spare(subject.identity),
+                .stopped => {
+                    if (daemon.pauses.full()) return;
+                    daemon.pauses.push(.{
+                        .process = subject.*,
+                        .notification_id = 0,
+                        .request = 0,
+                        .ask_due_ms = 0,
+                        .stopped_seen = true,
+                    });
+                    log.info("still paused from before: {s} (PID {d})", .{
+                        subject.name_slice(), subject.identity.pid,
+                    });
+                },
+            }
+        }
+
+        fn spare_restore(daemon: *Daemon, identity: Identity) void {
+            assert(identity.pid > 0);
+            // As for a pause: only a process that the filter admits, never poomd itself.
+            if (!effects.process_admitted(daemon.context, identity)) return;
+            if (daemon.pause_find_identity(identity) != null) return; // Paused, which wins.
+            if (effects.process_state(daemon.context, identity) == .gone) return;
+            daemon.spare(identity);
+            assert(daemon.pause_find_identity(identity) == null);
+        }
+
+        fn spare(daemon: *Daemon, identity: Identity) void {
+            assert(identity.pid > 0);
+            if (policy.identities_contain(daemon.spared.slice(), identity)) return;
+            if (daemon.spared.full()) _ = daemon.spared.ordered_remove(0);
+            daemon.spared.push(identity);
+            daemon.state_dirty = true;
+            assert(policy.identities_contain(daemon.spared.slice(), identity));
+        }
+
+        fn pause_find_request(daemon: *const Daemon, request: u64) ?u32 {
+            assert(request > 0);
+            for (daemon.pauses.slice(), 0..) |*pause, index| {
+                if (pause.request == request) return @intCast(index);
+            }
+            return null;
+        }
+
+        fn pause_find_notification(daemon: *const Daemon, notification_id: u32) ?u32 {
+            assert(notification_id > 0);
+            for (daemon.pauses.slice(), 0..) |*pause, index| {
+                if (pause.notification_id == notification_id) return @intCast(index);
+            }
+            return null;
+        }
+
+        fn pause_find_identity(daemon: *const Daemon, identity: Identity) ?u32 {
+            assert(identity.pid > 0);
+            for (daemon.pauses.slice(), 0..) |*pause, index| {
+                if (pause.process.identity.eql(identity)) return @intCast(index);
+            }
+            return null;
+        }
+    };
+}

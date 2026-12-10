@@ -1,0 +1,286 @@
+//! The real system, as the daemon's context: /proc, signals, the notification server and the
+//! system monitor. CachyOS and Arch Linux with KDE Plasma come first, which shows in the
+//! system monitor's command, and in the monitor's name among the protected processes.
+//!
+//! The bus callbacks run inside a wait, and only record events, which the next tick applies.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const linux = std.os.linux;
+
+const BoundedArrayType = @import("stdx/bounded_array.zig").BoundedArrayType;
+const clock = @import("linux/clock.zig");
+const config = @import("config.zig");
+const EffectsType = @import("daemon.zig").EffectsType;
+const Event = @import("event.zig").Event;
+const log = @import("log.zig");
+const notifications = @import("dbus/notifications.zig");
+const policy = @import("policy.zig");
+const process = @import("linux/process.zig");
+const process_scan = @import("linux/process_scan.zig");
+const procfs = @import("linux/procfs.zig");
+const question = @import("question.zig");
+
+/// The most waits for messages in one interval, after which the desktop rests out the interval.
+const wait_wakes_max = 16;
+
+/// Plasma's system monitor, started by the user manager as a service of its own under
+/// app.slice: it outlives a restart of poomd, its memory is not counted as poomd's, and it takes
+/// none of poomd's limits, such as its system call filter. Only systemd-run, which returns once
+/// the service started, is poomd's child.
+const monitor_argv = [_:null]?[*:0]const u8{
+    "systemd-run",
+    "--user",
+    "--quiet",
+    "--collect",
+    "--slice=app.slice",
+    "--",
+    "plasma-systemmonitor",
+};
+
+/// The question's buttons, keyed by the answers' names.
+const actions = actions: {
+    var result: [question.choices.len]notifications.Action = undefined;
+    for (question.choices, &result) |choice, *action| {
+        action.* = .{ .key = @tagName(choice.answer), .label = choice.label };
+    }
+    break :actions result;
+};
+
+/// Where the user manager keeps a slice of the user's: the format's text, twice the 10 digits
+/// of the largest uid, and the longest slice.
+const cgroup_format = "/user.slice/user-{d}.slice/user@{d}.service/{s}/";
+const cgroup_length_max = cgroup_length_max: {
+    var slice_length_max = 0;
+    for (policy.slices_admitted) |slice| slice_length_max = @max(slice_length_max, slice.len);
+    break :cgroup_length_max cgroup_format.len - "{d}{d}{s}".len + 2 * 10 + slice_length_max;
+};
+
+comptime {
+    assert(actions.len <= notifications.actions_max);
+    assert(std.math.maxInt(linux.uid_t) == 4294967295); // 10 digits, as cgroup_length_max assumes.
+}
+
+pub const Desktop = struct {
+    client: notifications.Client,
+    filter: process_scan.Filter,
+    /// Every message a wait handles runs one callback at most, which records one event at most.
+    events: BoundedArrayType(Event, wait_wakes_max * notifications.wait_messages_max),
+    cgroups: [policy.slices_admitted.len][]const u8,
+    cgroup_buffers: [policy.slices_admitted.len][cgroup_length_max]u8,
+    question_buffers: question.Buffers,
+
+    pub const effects = EffectsType(Desktop){
+        .memory_read = memory_read,
+        .processes_scan = processes_scan,
+        .process_state = process_state,
+        .process_admitted = process_admitted,
+        .process_signal = process_signal,
+        .question_send = question_send,
+        .question_close = question_close,
+        .monitor_open = monitor_open,
+    };
+
+    /// Initializes the desktop in place: its filter points into its own fields.
+    pub fn init(desktop: *Desktop, client: notifications.Client, cgroup_required: []const u8) void {
+        const uid = linux.getuid();
+        for (
+            policy.slices_admitted,
+            &desktop.cgroup_buffers,
+            &desktop.cgroups,
+        ) |slice, *buffer, *cgroup| {
+            cgroup.* = std.fmt.bufPrint(buffer, cgroup_format, .{ uid, uid, slice }) catch
+                unreachable;
+        }
+        desktop.client = client;
+        desktop.events = .empty;
+        desktop.filter = .{
+            .uid = uid,
+            .pid_own = linux.getpid(),
+            .cgroups_admitted = &desktop.cgroups,
+            .names_protected = &policy.names_protected,
+            .cgroup_required = cgroup_required,
+        };
+        assert(desktop.filter.pid_own > 0);
+        assert(desktop.filter.cgroups_admitted.len == policy.slices_admitted.len);
+    }
+
+    /// Routes the notification server's signals to this desktop's callbacks.
+    pub fn subscribe(desktop: *Desktop) bool {
+        assert(desktop.events.count == 0); // Once, at startup, before any event.
+        return desktop.client.subscribe(
+            desktop,
+            notify_action_callback,
+            notify_closed_callback,
+            notify_owner_callback,
+        );
+    }
+
+    /// Handles bus messages until `deadline_ms`; when messages keep coming, rests out the
+    /// interval after `wait_wakes_max` of them, so that the pace stays poomd's own. A tick that
+    /// overran the deadline still gets one pass over the messages that came meanwhile.
+    pub fn wait_until(desktop: *Desktop, deadline_ms: u64) notifications.Wait {
+        assert(deadline_ms > 0);
+        for (0..wait_wakes_max) |_| {
+            const now_ms = clock.monotonic_ms();
+            const remaining_ms = if (now_ms < deadline_ms) deadline_ms - now_ms else 0;
+            // The deadline is at most one interval away, which keeps the wait within its bounds.
+            assert(remaining_ms <= config.interval_ms_max);
+            const wait = desktop.client.wait(@intCast(remaining_ms));
+            if (wait == .disconnected) return .disconnected;
+            if (remaining_ms == 0) return .connected;
+        }
+        const now_ms = clock.monotonic_ms();
+        if (now_ms < deadline_ms) clock.sleep_ms(deadline_ms - now_ms);
+        return .connected;
+    }
+
+    /// Shows a notification without buttons, and waits until the server took it: for the last
+    /// words before exiting.
+    pub fn tell(desktop: *Desktop, summary: [:0]const u8, body: [:0]const u8) void {
+        assert(summary.len > 0);
+        assert(body.len > 0);
+        const notification = notifications.Notification{
+            .application = "poomd",
+            .icon = "dialog-error",
+            .summary = summary,
+            .body = body,
+            .actions = &.{},
+            .urgency = .critical,
+            .expire_timeout_ms = 0,
+        };
+        if (desktop.client.notify_call(&notification) == null) {
+            log.info("could not tell the user: {s}", .{summary});
+        }
+    }
+
+    fn memory_read(_: *Desktop) ?procfs.Memory {
+        const memory = procfs.memory_read() orelse return null;
+        assert(memory.ram_bytes_available <= memory.ram_bytes_total);
+        return memory;
+    }
+
+    fn processes_scan(desktop: *Desktop, table: []process_scan.Process) u32 {
+        assert(table.len > 0);
+        const count = process_scan.scan(&desktop.filter, table);
+        assert(count <= table.len);
+        return count;
+    }
+
+    fn process_state(desktop: *Desktop, identity: process.Identity) process.State {
+        assert(identity.pid > 0);
+        assert(identity.pid != desktop.filter.pid_own); // poomd never watches itself.
+        return process.state_of(identity);
+    }
+
+    /// The identity comes from the state file, and may name poomd itself, which the filter
+    /// never admits.
+    fn process_admitted(desktop: *Desktop, identity: process.Identity) bool {
+        assert(identity.pid > 0);
+        const admitted = process_scan.admitted(&desktop.filter, identity.pid);
+        if (admitted) assert(identity.pid != desktop.filter.pid_own);
+        return admitted;
+    }
+
+    fn process_signal(
+        desktop: *Desktop,
+        identity: process.Identity,
+        signal: process.Signal,
+    ) bool {
+        assert(identity.pid > 1); // Never init: it lives outside every slice poomd admits.
+        assert(identity.pid != desktop.filter.pid_own);
+        return process.signal_send(identity, signal);
+    }
+
+    fn question_send(desktop: *Desktop, subject: *const process_scan.Process) ?u64 {
+        assert(subject.identity.pid != desktop.filter.pid_own);
+        assert(subject.name_length > 0);
+        const text = question.text_write(subject, &desktop.question_buffers);
+        const notification = notifications.Notification{
+            .application = "poomd",
+            .icon = "dialog-warning",
+            .summary = text.summary,
+            .body = text.body,
+            .actions = &actions,
+            .urgency = .critical,
+            .expire_timeout_ms = 0,
+        };
+        const callback = notify_reply_callback;
+        const request = desktop.client.notify_send(&notification, desktop, callback) orelse
+            return null;
+        assert(request > 0); // A cookie, which sd-bus counts from 1.
+        return request;
+    }
+
+    fn question_close(desktop: *Desktop, notification_id: u32) void {
+        assert(notification_id > 0); // The server reserves 0 for none.
+        if (!desktop.client.close_send(notification_id)) {
+            log.info("could not close notification {d}", .{notification_id});
+        }
+    }
+
+    fn monitor_open(_: *Desktop) void {
+        comptime assert(monitor_argv[0] != null);
+        if (!process.spawn(&monitor_argv)) log.info("could not start plasma-systemmonitor", .{});
+    }
+
+    fn event_record(userdata: ?*anyopaque, event: Event) void {
+        assert(userdata != null); // Every subscription and call passes the desktop.
+        const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
+        desktop.events.push(event);
+        assert(desktop.events.count > 0);
+    }
+
+    // The callbacks run inside sd_bus_process, during a wait: each only records what it saw.
+
+    fn notify_reply_callback(
+        message: ?*notifications.Message,
+        userdata: ?*anyopaque,
+        _: ?*notifications.Error,
+    ) callconv(.c) c_int {
+        const reply = notifications.reply_read(message orelse return 0) orelse return 0;
+        assert(reply.cookie > 0);
+        event_record(userdata, .{ .notify_reply = .{
+            .request = reply.cookie,
+            .notification_id = reply.notification_id,
+        } });
+        return 0;
+    }
+
+    fn notify_action_callback(
+        message: ?*notifications.Message,
+        userdata: ?*anyopaque,
+        _: ?*notifications.Error,
+    ) callconv(.c) c_int {
+        const invoked = notifications.action_read(message orelse return 0) orelse return 0;
+        assert(invoked.notification_id > 0);
+        // Another key, such as the server's "default", is no answer.
+        const answer = question.answer_parse(invoked.key) orelse return 0;
+        event_record(userdata, .{ .action = .{
+            .notification_id = invoked.notification_id,
+            .answer = answer,
+        } });
+        return 0;
+    }
+
+    fn notify_closed_callback(
+        message: ?*notifications.Message,
+        userdata: ?*anyopaque,
+        _: ?*notifications.Error,
+    ) callconv(.c) c_int {
+        const notification_id = notifications.closed_read(message orelse return 0) orelse return 0;
+        assert(notification_id > 0);
+        event_record(userdata, .{ .closed = .{ .notification_id = notification_id } });
+        return 0;
+    }
+
+    fn notify_owner_callback(
+        message: ?*notifications.Message,
+        userdata: ?*anyopaque,
+        _: ?*notifications.Error,
+    ) callconv(.c) c_int {
+        assert(message != null);
+        event_record(userdata, .server_change);
+        return 0;
+    }
+};

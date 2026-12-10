@@ -1,0 +1,480 @@
+//! Who may be paused, and when: the decisions, as pure functions of what poomd read.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const procfs = @import("linux/procfs.zig");
+const Identity = @import("linux/process.zig").Identity;
+const Process = @import("linux/process_scan.zig").Process;
+const name_length_max = @import("linux/process_scan.zig").name_length_max;
+
+/// The user manager's slices whose processes qualify: applications and background services.
+/// The desktop itself lives in session.slice, which is not here.
+pub const slices_admitted = [_][]const u8{ "app.slice", "background.slice" };
+
+/// Terminals and multiplexers, as the kernel names them in at most 15 characters: pausing one
+/// would freeze every session inside it. A server that renames itself is listed by the name it
+/// takes ("tmux: server"), and a long name as the kernel cuts it ("gnome-terminal-" for
+/// gnome-terminal-server). And the system monitor, which the question opens.
+pub const names_protected = [_][]const u8{
+    "alacritty",
+    "foot",
+    "ghostty",
+    "gnome-terminal-",
+    "kitty",
+    "konsole",
+    "plasma-systemmo",
+    "ptyxis",
+    "ptyxis-agent",
+    "screen",
+    "tmux",
+    "tmux: client",
+    "tmux: server",
+    "wezterm-gui",
+    "wezterm-mux-ser",
+    "yakuake",
+    "zellij",
+};
+
+comptime {
+    for (names_protected) |name| assert(name.len <= name_length_max);
+    for (slices_admitted) |slice| assert(std.mem.endsWith(u8, slice, ".slice"));
+}
+
+pub const Assessment = struct {
+    /// RAM available is below the threshold, or will be by the next check at the rate it falls.
+    low: bool,
+    /// Within twice the threshold, now or by the next check: poomd scans processes, so that it
+    /// has history when memory turns low.
+    near: bool,
+    /// RAM available plus swap free fell at least `fall_bytes_min` from the most it was since
+    /// the window started.
+    falling: bool,
+};
+
+/// Growers that grew at least 1/`growers_alike_divisor` as much as the biggest are paused with
+/// it: test workers run side by side grow alike, and are one runaway.
+pub const growers_alike_divisor = 2;
+
+/// RAM available at the next check, `interval_ms` away, if it keeps falling at the rate it fell
+/// since the last check, `elapsed_ms` ago. When it did not fall, it stays as it is.
+pub fn available_project(options: struct {
+    available_bytes: u64,
+    available_bytes_last: u64,
+    elapsed_ms: u64,
+    interval_ms: u32,
+}) u64 {
+    assert(options.interval_ms > 0);
+    const available_bytes = options.available_bytes;
+    if (options.available_bytes_last <= available_bytes) return available_bytes;
+    if (options.elapsed_ms == 0) return available_bytes; // No time between them: no rate.
+
+    // Wide, since the numbers are the kernel's: the product of a fall and an interval.
+    const fall_bytes: u128 = options.available_bytes_last - available_bytes;
+    const fall_bytes_next = fall_bytes * options.interval_ms / options.elapsed_ms;
+    const available_bytes_next = available_bytes -| std.math.lossyCast(u64, fall_bytes_next);
+    assert(available_bytes_next < available_bytes or fall_bytes_next == 0);
+    return available_bytes_next;
+}
+
+pub fn memory_assess(options: struct {
+    memory: procfs.Memory,
+    /// RAM available at the next check: `available_project`'s.
+    available_bytes_next: u64,
+    /// The most RAM available plus swap free since the window started; null without one.
+    free_bytes_peak: ?u64,
+    available_percent_low: u32,
+    fall_bytes_min: u64,
+}) Assessment {
+    const memory = options.memory;
+    assert(memory.ram_bytes_available <= memory.ram_bytes_total);
+    assert(options.available_bytes_next <= memory.ram_bytes_available);
+    assert(options.available_percent_low < 100);
+
+    // The next check's is the lower: it is now's when memory does not fall.
+    const available_scaled = options.available_bytes_next * 100;
+    const threshold_scaled = memory.ram_bytes_total * options.available_percent_low;
+    const free_bytes = memory.ram_bytes_available + memory.swap_bytes_free;
+    const free_bytes_fallen = if (options.free_bytes_peak) |peak|
+        peak >= free_bytes + options.fall_bytes_min
+    else
+        false;
+    const assessment = Assessment{
+        .low = available_scaled < threshold_scaled,
+        .near = available_scaled < threshold_scaled * 2,
+        .falling = free_bytes_fallen,
+    };
+    if (assessment.low) assert(assessment.near);
+    return assessment;
+}
+
+/// Fills `sizes_bytes_start` for the `current` scan: each process's size when the window
+/// started, carried over from the `previous` scan, or its size now when this scan is the first
+/// to see it. Both scans are sorted by PID, so one merged walk finds each process's previous
+/// entry.
+pub fn sizes_carry(options: struct {
+    current: []const Process,
+    previous: []const Process,
+    previous_sizes_bytes_start: []const u64,
+    sizes_bytes_start: []u64,
+}) void {
+    assert(options.current.len == options.sizes_bytes_start.len);
+    assert(options.previous.len == options.previous_sizes_bytes_start.len);
+    assert(processes_sorted(options.current));
+    assert(processes_sorted(options.previous));
+
+    var previous_index: usize = 0;
+    for (options.current, options.sizes_bytes_start) |*entry, *size_bytes_start| {
+        while (previous_index < options.previous.len) : (previous_index += 1) {
+            if (options.previous[previous_index].identity.pid >= entry.identity.pid) break;
+        }
+        size_bytes_start.* = entry.size_bytes;
+        if (previous_index == options.previous.len) continue;
+        const before = &options.previous[previous_index];
+        if (!before.identity.eql(entry.identity)) continue; // A reused PID: a new process.
+        size_bytes_start.* = options.previous_sizes_bytes_start[previous_index];
+    }
+    assert(previous_index <= options.previous.len);
+}
+
+pub const GrowerSearch = struct {
+    /// A scan, sorted by PID.
+    processes: []const Process,
+    /// Each process's size when the window started: `sizes_carry`'s.
+    sizes_bytes_start: []const u64,
+    spared: []const Identity,
+    paused: []const Identity,
+    growth_bytes_min: u64,
+};
+
+/// The processes to pause, into `growers` as indexes into `processes`, biggest first, and how
+/// many: the one that grew the most since the window started, by at least `growth_bytes_min`,
+/// and every other that grew at least half as much, as many as `growers` holds. Processes
+/// spared or paused already are never chosen: the greedy choice among the rest.
+pub fn growers_find(search: GrowerSearch, growers: []u32) u32 {
+    assert(growers.len > 0);
+    assert(search.growth_bytes_min > 0);
+    assert(search.processes.len == search.sizes_bytes_start.len);
+
+    var growth_bytes_min = search.growth_bytes_min;
+    var count: u32 = 0;
+    for (growers) |*grower| {
+        grower.* = grower_biggest(search, growers[0..count], growth_bytes_min) orelse break;
+        if (count == 0) {
+            const growth_bytes_first = growth_bytes_of(search, grower.*);
+            growth_bytes_min = @max(growth_bytes_min, growth_bytes_first / growers_alike_divisor);
+        }
+        count += 1;
+    }
+    assert(count <= growers.len);
+    for (growers[0..count]) |grower| assert(growth_bytes_of(search, grower) >= growth_bytes_min);
+    return count;
+}
+
+/// The process that grew the most since the window started, by at least `growth_bytes_min`,
+/// among those not `chosen` already, spared or paused.
+fn grower_biggest(search: GrowerSearch, chosen: []const u32, growth_bytes_min: u64) ?u32 {
+    assert(growth_bytes_min > 0);
+    var grower: ?u32 = null;
+    var grower_growth_bytes: u64 = 0;
+    for (search.processes, search.sizes_bytes_start, 0..) |*entry, size_bytes_start, index| {
+        const growth_bytes = entry.size_bytes -| size_bytes_start;
+        if (growth_bytes < growth_bytes_min) continue;
+        if (growth_bytes <= grower_growth_bytes) continue;
+        if (std.mem.indexOfScalar(u32, chosen, @intCast(index)) != null) continue;
+        if (identities_contain(search.spared, entry.identity)) continue;
+        if (identities_contain(search.paused, entry.identity)) continue;
+        grower = @intCast(index);
+        grower_growth_bytes = growth_bytes;
+    }
+    if (grower == null) assert(grower_growth_bytes == 0);
+    return grower;
+}
+
+fn growth_bytes_of(search: GrowerSearch, index: u32) u64 {
+    return search.processes[index].size_bytes -| search.sizes_bytes_start[index];
+}
+
+pub fn processes_sorted(processes: []const Process) bool {
+    if (processes.len < 2) return true;
+    for (processes[0 .. processes.len - 1], processes[1..]) |before, after| {
+        if (before.identity.pid >= after.identity.pid) return false;
+    }
+    return true;
+}
+
+/// For sorting a scan by PID. It asserts nothing about its arguments: from 1024 elements up,
+/// std.mem.sort compares an element with itself.
+pub fn process_less(_: void, a: Process, b: Process) bool {
+    return a.identity.pid < b.identity.pid;
+}
+
+pub fn identities_contain(identities: []const Identity, identity: Identity) bool {
+    assert(identity.pid > 0);
+    for (identities) |candidate| {
+        if (candidate.eql(identity)) return true;
+    }
+    return false;
+}
+
+const testing = std.testing;
+const mib = 1024 * 1024;
+const gib = 1024 * mib;
+
+fn process_test(pid: i32, start_ticks: u64, size_bytes: u64) Process {
+    assert(pid > 0);
+    var entry = Process{
+        .identity = .{ .pid = pid, .start_ticks = start_ticks },
+        .size_bytes = size_bytes,
+        .name_length = 4,
+        .name = @splat(0),
+    };
+    @memcpy(entry.name[0..4], "test");
+    return entry;
+}
+
+test growers_find {
+    // The largest process grew a little and the runaway grew most: greedy takes the runaway,
+    // alone, since the other grew less than half as much.
+    const processes = [_]Process{
+        process_test(1, 10, 4040 * mib),
+        process_test(2, 20, 1100 * mib),
+        process_test(3, 30, 60 * mib),
+    };
+    const sizes_bytes_start = [_]u64{ 4000 * mib, 100 * mib, 50 * mib };
+    const search = GrowerSearch{
+        .processes = &processes,
+        .sizes_bytes_start = &sizes_bytes_start,
+        .spared = &.{},
+        .paused = &.{},
+        .growth_bytes_min = 32 * mib,
+    };
+    var growers: [4]u32 = undefined;
+    try testing.expectEqual(1, growers_find(search, &growers));
+    try testing.expectEqual(1, growers[0]);
+
+    // A spared process is never chosen again, nor a paused one: the next grower is.
+    var excluded = search;
+    excluded.spared = &.{.{ .pid = 2, .start_ticks = 20 }};
+    try testing.expectEqual(1, growers_find(excluded, &growers));
+    try testing.expectEqual(0, growers[0]);
+    excluded.spared = &.{};
+    excluded.paused = &.{.{ .pid = 2, .start_ticks = 20 }};
+    try testing.expectEqual(1, growers_find(excluded, &growers));
+    try testing.expectEqual(0, growers[0]);
+
+    // Growth under the minimum, and shrinking, do not count.
+    var small = search;
+    small.growth_bytes_min = 2000 * mib;
+    try testing.expectEqual(0, growers_find(small, &growers));
+    var shrunk = search;
+    shrunk.processes = &.{process_test(1, 10, 1 * mib)};
+    shrunk.sizes_bytes_start = &.{4000 * mib};
+    try testing.expectEqual(0, growers_find(shrunk, &growers));
+}
+
+test "growers_find: growers alike come together, biggest first, as many as there is room for" {
+    // Growth of 500, 1000, 499 and 800 MiB: the three that grew at least half as much as the
+    // biggest, in order of growth; 499 MiB is just under half. With room for two, the biggest
+    // two.
+    const processes = [_]Process{
+        process_test(1, 1, 600 * mib),
+        process_test(2, 1, 1100 * mib),
+        process_test(3, 1, 599 * mib),
+        process_test(4, 1, 900 * mib),
+    };
+    const search = GrowerSearch{
+        .processes = &processes,
+        .sizes_bytes_start = &.{ 100 * mib, 100 * mib, 100 * mib, 100 * mib },
+        .spared = &.{},
+        .paused = &.{},
+        .growth_bytes_min = 32 * mib,
+    };
+    var growers: [4]u32 = undefined;
+    try testing.expectEqual(3, growers_find(search, &growers));
+    try testing.expectEqualSlices(u32, &.{ 1, 3, 0 }, growers[0..3]);
+    try testing.expectEqual(2, growers_find(search, growers[0..2]));
+    try testing.expectEqualSlices(u32, &.{ 1, 3 }, growers[0..2]);
+}
+
+test "growers_find: matches a brute-force search on random tables" {
+    // Random sizes, spared processes and room, checked against the simplest search there is:
+    // every process's growth, sorted, and cut at half the biggest.
+    var prng = std.Random.DefaultPrng.init(0x900d);
+    const random = prng.random();
+    var processes: [64]Process = undefined;
+    var sizes_bytes_start: [64]u64 = undefined;
+    for (0..1000) |_| {
+        for (&processes, &sizes_bytes_start, 1..) |*entry, *size_bytes_start, pid| {
+            size_bytes_start.* = random.intRangeAtMost(u64, 0, 200) * mib;
+            const size_bytes = random.intRangeAtMost(u64, 0, 300) * mib;
+            entry.* = process_test(@intCast(pid), 1, size_bytes);
+        }
+        const spared = [_]Identity{.{ .pid = random.intRangeAtMost(i32, 1, 64), .start_ticks = 1 }};
+        const search = GrowerSearch{
+            .processes = &processes,
+            .sizes_bytes_start = &sizes_bytes_start,
+            .spared = &spared,
+            .paused = &.{},
+            .growth_bytes_min = 32 * mib,
+        };
+        var growers: [8]u32 = undefined;
+        const room = random.intRangeAtMost(usize, 1, growers.len);
+        const count = growers_find(search, growers[0..room]);
+
+        var expected: [64]u64 = undefined;
+        const expected_count = growths_brute_force(search, &expected);
+        try testing.expectEqual(@min(expected_count, room), count);
+        for (growers[0..count], expected[0..count]) |grower, growth_bytes| {
+            try testing.expectEqual(growth_bytes, growth_bytes_of(search, grower));
+        }
+    }
+}
+
+/// The growth of every process `growers_find` should take, biggest first, into `growths`.
+fn growths_brute_force(search: GrowerSearch, growths: []u64) usize {
+    var count: usize = 0;
+    for (search.processes, search.sizes_bytes_start) |*entry, size_bytes_start| {
+        if (identities_contain(search.spared, entry.identity)) continue;
+        if (entry.size_bytes < size_bytes_start + search.growth_bytes_min) continue;
+        growths[count] = entry.size_bytes - size_bytes_start;
+        count += 1;
+    }
+    std.mem.sort(u64, growths[0..count], {}, std.sort.desc(u64));
+    if (count == 0) return 0;
+    const growth_bytes_min = growths[0] / growers_alike_divisor;
+    var alike_count: usize = 0;
+    while (alike_count < count and growths[alike_count] >= growth_bytes_min) alike_count += 1;
+    return alike_count;
+}
+
+test "sizes_carry: matches a brute-force search on random tables" {
+    // Random tables, where PIDs come and go and start times change, checked against the
+    // simplest search: every current process against every previous one.
+    var prng = std.Random.DefaultPrng.init(0xca77);
+    const random = prng.random();
+    var previous: [64]Process = undefined;
+    var previous_sizes_bytes_start: [64]u64 = undefined;
+    var current: [64]Process = undefined;
+    var sizes_bytes_start: [64]u64 = undefined;
+    for (0..1000) |_| {
+        var previous_count: usize = 0;
+        var current_count: usize = 0;
+        for (1..65) |pid| {
+            if (random.boolean()) {
+                previous[previous_count] = process_test(@intCast(pid), 1, 0);
+                previous_sizes_bytes_start[previous_count] = random.int(u32);
+                previous_count += 1;
+            }
+            if (random.boolean()) {
+                const start_ticks = random.intRangeAtMost(u64, 1, 2);
+                const size_bytes = random.int(u32);
+                current[current_count] = process_test(@intCast(pid), start_ticks, size_bytes);
+                current_count += 1;
+            }
+        }
+        sizes_carry(.{
+            .current = current[0..current_count],
+            .previous = previous[0..previous_count],
+            .previous_sizes_bytes_start = previous_sizes_bytes_start[0..previous_count],
+            .sizes_bytes_start = sizes_bytes_start[0..current_count],
+        });
+        for (current[0..current_count], sizes_bytes_start[0..current_count]) |*entry, carried| {
+            var expected = entry.size_bytes; // First seen: its growth starts now.
+            for (previous[0..previous_count], previous_sizes_bytes_start[0..previous_count]) |
+                before,
+                size_bytes_start,
+            | {
+                if (before.identity.eql(entry.identity)) expected = size_bytes_start;
+            }
+            try testing.expectEqual(expected, carried);
+        }
+    }
+}
+
+var processes_many: [4096]Process = undefined;
+
+test "process_less: sorts a full scan table, whose sort compares an element with itself" {
+    // In reverse order, so that the sort has work to do, at the size of poomd's table.
+    for (&processes_many, 0..) |*entry, index| {
+        entry.* = process_test(@intCast(processes_many.len - index), 1, 1 * mib);
+    }
+    std.mem.sort(Process, &processes_many, {}, process_less);
+    try testing.expect(processes_sorted(&processes_many));
+}
+
+test available_project {
+    // 1 GiB fell in the last interval: 1 GiB less by the next. A check that came late, after
+    // two intervals, halves the rate.
+    try testing.expectEqual(5 * gib, project_test(6 * gib, 7 * gib, 500));
+    try testing.expectEqual(5 * gib + 512 * mib, project_test(6 * gib, 7 * gib, 1000));
+
+    // Negative space: memory that rose, or stayed, stays as it is; a fall faster than what is
+    // left ends at none; two checks in the same millisecond have no rate.
+    try testing.expectEqual(6 * gib, project_test(6 * gib, 5 * gib, 500));
+    try testing.expectEqual(6 * gib, project_test(6 * gib, 6 * gib, 500));
+    try testing.expectEqual(0, project_test(6 * gib, 20 * gib, 500));
+    try testing.expectEqual(6 * gib, project_test(6 * gib, 7 * gib, 0));
+}
+
+fn project_test(available_bytes: u64, available_bytes_last: u64, elapsed_ms: u64) u64 {
+    return available_project(.{
+        .available_bytes = available_bytes,
+        .available_bytes_last = available_bytes_last,
+        .elapsed_ms = elapsed_ms,
+        .interval_ms = 500,
+    });
+}
+
+test memory_assess {
+    const total = 32 * gib;
+    const plenty = procfs.Memory{
+        .ram_bytes_total = total,
+        .ram_bytes_available = 20 * gib,
+        .swap_bytes_free = 30 * gib,
+    };
+    const calm = assess_test(plenty, 20 * gib, null);
+    try testing.expect(!calm.low);
+    try testing.expect(!calm.near);
+    try testing.expect(!calm.falling); // No window: nothing to fall from.
+
+    // 4 GiB available of 32 is 12.5%, below 15%; free fell 1 GiB from the window's peak.
+    const short = procfs.Memory{
+        .ram_bytes_total = total,
+        .ram_bytes_available = 4 * gib,
+        .swap_bytes_free = 30 * gib,
+    };
+    const falling = assess_test(short, 4 * gib, 35 * gib);
+    try testing.expect(falling.low);
+    try testing.expect(falling.near);
+    try testing.expect(falling.falling);
+
+    // Negative space: a fall one byte short of the minimum is no fall, and a rise is none.
+    try testing.expect(!assess_test(short, 4 * gib, 34 * gib + 64 * mib - 1).falling);
+    try testing.expect(!assess_test(short, 4 * gib, 33 * gib).falling);
+
+    // 8 GiB of 32 is 25%: near, under twice the threshold, but not low, unless the next check
+    // finds it under 15% at the rate it falls.
+    const nearly = procfs.Memory{
+        .ram_bytes_total = total,
+        .ram_bytes_available = 8 * gib,
+        .swap_bytes_free = 0,
+    };
+    try testing.expect(assess_test(nearly, 8 * gib, null).near);
+    try testing.expect(!assess_test(nearly, 8 * gib, null).low);
+    try testing.expect(assess_test(nearly, 4 * gib, null).low);
+
+    // 20 GiB is far from low, but not when the next check would find 9 GiB.
+    try testing.expect(assess_test(plenty, 9 * gib, null).near);
+    try testing.expect(!assess_test(plenty, 9 * gib, null).low);
+}
+
+fn assess_test(memory: procfs.Memory, available_bytes_next: u64, free_bytes_peak: ?u64) Assessment {
+    return memory_assess(.{
+        .memory = memory,
+        .available_bytes_next = available_bytes_next,
+        .free_bytes_peak = free_bytes_peak,
+        .available_percent_low = 15,
+        .fall_bytes_min = 64 * mib,
+    });
+}

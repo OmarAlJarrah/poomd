@@ -1,0 +1,242 @@
+//! The state file: what is paused and what was spared, one record a line, so that a restart
+//! neither orphans a paused process nor pauses a spared one again.
+//!
+//! "paused PID START SIZE NOTIFICATION NAME" records a paused process, and "spared PID START" a
+//! process the user resumed. The name comes last because it may hold spaces.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const linux = std.os.linux;
+
+const log = @import("log.zig");
+const procfs = @import("linux/procfs.zig");
+const Identity = @import("linux/process.zig").Identity;
+const process_scan = @import("linux/process_scan.zig");
+const Process = process_scan.Process;
+const name_length_max = process_scan.name_length_max;
+
+pub const Record = union(enum) {
+    paused: struct { process: Process, notification_id: u32 },
+    spared: Identity,
+};
+
+/// The most records a file holds.
+pub const records_max = 128;
+
+/// The longest line of each kind: the keyword, the numbers at their widest, the spaces between,
+/// the name, and the newline.
+const paused_line_length_max = "paused".len + 10 + 20 + 20 + 10 + name_length_max + 6;
+const spared_line_length_max = "spared".len + 10 + 20 + 3;
+const line_length_max: u32 = @max(paused_line_length_max, spared_line_length_max);
+const text_length_max = records_max * line_length_max;
+
+var text_buffer: [text_length_max + 1]u8 = undefined;
+
+/// Writes the records to a new file beside `path`, then renames it over `path`, so that a
+/// reader sees the old file or the new one, never a part of one.
+pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record) bool {
+    assert(records.len <= records_max);
+    assert(std.mem.startsWith(u8, path_new, path)); // Beside it, so the rename is atomic.
+
+    var length: usize = 0;
+    for (records) |*record| {
+        length += line_encode(record, text_buffer[length..]).len;
+    }
+    assert(length <= text_length_max);
+    if (!file_write(path_new, text_buffer[0..length])) return false;
+    return linux.errno(linux.rename(path_new, path)) == .SUCCESS;
+}
+
+/// Reads the file's records into `records`; returns how many, 0 when there is no file. Lines
+/// that do not parse are skipped: a person may have edited the file.
+pub fn load(path: [:0]const u8, records: []Record) u32 {
+    assert(records.len > 0);
+    assert(records.len <= records_max);
+
+    const text = procfs.file_read(path, &text_buffer) orelse return 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var count: u32 = 0;
+    for (0..records_max + 1) |_| {
+        const line = lines.next() orelse break;
+        if (count == records.len) break;
+        if (line.len == 0) continue;
+        records[count] = line_decode(line) orelse {
+            log.info("ignoring a malformed line in {s}", .{path});
+            continue;
+        };
+        count += 1;
+    }
+    assert(count <= records.len);
+    return count;
+}
+
+pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
+    assert(buffer.len >= paused_line_length_max);
+    const line = switch (record.*) {
+        .paused => |paused| line: {
+            const process = &paused.process;
+            assert(process.identity.pid > 0);
+            assert(process.name_length > 0);
+            assert(std.mem.indexOfScalar(u8, process.name_slice(), '\n') == null);
+            break :line std.fmt.bufPrint(buffer, "paused {d} {d} {d} {d} {s}\n", .{
+                process.identity.pid,
+                process.identity.start_ticks,
+                process.size_bytes,
+                paused.notification_id,
+                process.name_slice(),
+            }) catch unreachable;
+        },
+        .spared => |identity| line: {
+            assert(identity.pid > 0);
+            break :line std.fmt.bufPrint(buffer, "spared {d} {d}\n", .{
+                identity.pid, identity.start_ticks,
+            }) catch unreachable;
+        },
+    };
+    assert(line.len <= paused_line_length_max);
+    return line;
+}
+
+/// A line back into its record; null when it is malformed. The name is made safe as a scan
+/// makes it, since a person may have edited the file.
+pub fn line_decode(line: []const u8) ?Record {
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    const keyword = fields.next() orelse return null;
+    const pid = number_parse(linux.pid_t, fields.next()) orelse return null;
+    if (pid <= 0) return null;
+    const identity = Identity{
+        .pid = pid,
+        .start_ticks = number_parse(u64, fields.next()) orelse return null,
+    };
+    if (std.mem.eql(u8, keyword, "spared")) {
+        if (fields.next() != null) return null;
+        return .{ .spared = identity };
+    }
+    if (!std.mem.eql(u8, keyword, "paused")) return null;
+
+    const size_bytes = number_parse(u64, fields.next()) orelse return null;
+    const notification_id = number_parse(u32, fields.next()) orelse return null;
+    const name = fields.rest();
+    if (name.len == 0) return null;
+    if (name.len > name_length_max) return null;
+    var process = Process{
+        .identity = identity,
+        .size_bytes = size_bytes,
+        .name_length = 0,
+        .name = undefined,
+    };
+    process.name_length = process_scan.name_sanitize(name, &process.name);
+    assert(process.name_length == name.len);
+    assert(process.identity.pid > 0);
+    assert(process.name_length > 0);
+    return .{ .paused = .{ .process = process, .notification_id = notification_id } };
+}
+
+fn number_parse(comptime Number: type, field: ?[]const u8) ?Number {
+    const text = field orelse return null;
+    if (text.len == 0) return null;
+    return std.fmt.parseInt(Number, text, 10) catch null;
+}
+
+fn file_write(path: [:0]const u8, bytes: []const u8) bool {
+    assert(path[0] == '/');
+    assert(bytes.len <= text_length_max);
+
+    // A symbolic link in place of the file fails the open rather than redirect the write, and a
+    // FIFO fails it rather than hang poomd until something reads.
+    const opened = linux.open(path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0o600);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+
+    var written: usize = 0;
+    for (0..bytes.len + 1) |_| {
+        if (written == bytes.len) return true;
+        const got = linux.write(fd, bytes[written..].ptr, bytes.len - written);
+        if (linux.errno(got) != .SUCCESS) return false;
+        if (got == 0) return false;
+        written += got;
+    }
+    unreachable; // Each write moves at least one byte.
+}
+
+const testing = std.testing;
+
+fn process_test(name: []const u8) Process {
+    assert(name.len <= name_length_max);
+    var process = Process{
+        .identity = .{ .pid = 4242, .start_ticks = 987654 },
+        .size_bytes = 73014444032,
+        .name_length = @intCast(name.len),
+        .name = undefined,
+    };
+    @memcpy(process.name[0..name.len], name);
+    return process;
+}
+
+test "line_encode and line_decode: what is written reads back the same" {
+    const records = [_]Record{
+        .{ .paused = .{ .process = process_test("Isolated Web Co"), .notification_id = 17 } },
+        .{ .spared = .{ .pid = 7, .start_ticks = 8 } },
+    };
+    var buffer: [paused_line_length_max]u8 = undefined;
+    for (&records) |*record| {
+        const line = line_encode(record, &buffer);
+        try testing.expect(std.mem.endsWith(u8, line, "\n"));
+        const decoded = line_decode(line[0 .. line.len - 1]).?;
+        switch (record.*) {
+            .paused => |paused| {
+                const process = decoded.paused.process;
+                try testing.expectEqual(paused.process.identity, process.identity);
+                try testing.expectEqual(paused.process.size_bytes, process.size_bytes);
+                try testing.expectEqual(17, decoded.paused.notification_id);
+                try testing.expectEqualStrings("Isolated Web Co", process.name_slice());
+            },
+            .spared => |identity| try testing.expectEqual(identity, decoded.spared),
+        }
+    }
+}
+
+test "line_decode: a name that is not valid UTF-8 is made safe, as a scan makes it" {
+    const decoded = line_decode("paused 1 2 3 4 a\xffb").?;
+    try testing.expectEqualStrings("a?b", decoded.paused.process.name_slice());
+}
+
+test "line_decode: malformed lines are refused" {
+    const malformed = [_][]const u8{
+        "",
+        "paused",
+        "paused x 2 3 4 name",
+        "paused 0 2 3 4 name",
+        "paused -5 2 3 4 name",
+        "paused 1 2 3 4",
+        "paused 1 2 3 4 sixteen_letters_",
+        "paused 1 2 3 99999999999 name",
+        "paused 1  3 4 name",
+        "spared 1",
+        "spared 1 2 3",
+        "resumed 1 2",
+    };
+    for (malformed) |line| try testing.expectEqual(null, line_decode(line));
+}
+
+test "line_encode: the longest lines fit, at the widest numbers" {
+    var process = process_test("fifteen_letters");
+    process.identity = .{ .pid = std.math.maxInt(i32), .start_ticks = std.math.maxInt(u64) };
+    process.size_bytes = std.math.maxInt(u64);
+    const paused = Record{ .paused = .{
+        .process = process,
+        .notification_id = std.math.maxInt(u32),
+    } };
+    const spared = Record{ .spared = process.identity };
+    var buffer: [paused_line_length_max]u8 = undefined;
+    try testing.expect(line_encode(&paused, &buffer).len <= paused_line_length_max);
+    try testing.expect(line_encode(&spared, &buffer).len <= spared_line_length_max);
+}

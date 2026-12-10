@@ -1,0 +1,261 @@
+//! poomd pauses the process that is filling memory, then asks what to do with it.
+//!
+//! When RAM available falls below `available_percent_low`, or will by the next check at the rate
+//! it falls, and keeps falling, poomd pauses (SIGSTOP) the process that grew the most within the
+//! window, the last 10 s at most, and with it every other that grew at least half as much; then
+//! the next ones while memory still falls: a greedy choice, at most `pauses_per_episode_max`
+//! times an episode. A paused process keeps its memory but takes no more, which leaves time to
+//! answer the notification: Kill it, Resume, or Open System Monitor.
+//!
+//! The desktop comes first. poomd acts while RAM is still free, before the desktop is swapped
+//! out, and never pauses the desktop itself: only processes in the user manager's app.slice and
+//! background.slice qualify (kwin and plasmashell live in session.slice), minus terminals and
+//! multiplexers, whose loss takes every session inside them along.
+//!
+//! poomd locks its memory, so it is not swapped out exactly when it is needed, and refuses to
+//! run when the lock fails.
+//!
+//! The cost, roughly: a check reads /proc/meminfo, under 2 KiB, every 500 ms, which takes about
+//! 30 us of CPU with the wait around it. Only when RAM available is within twice the threshold,
+//! now or by the next check, does it scan /proc: the cgroup file of every process on the system,
+//! about 500 on a desktop, kernel threads included, then the status and stat files of the 80 or
+//! so that qualify. That is some 660 files, two reads each, about 1 ms of CPU a scan as
+//! measured. Each of the two scan tables keeps, beside each process, its size when the window
+//! started: 32 KiB a table.
+//!
+//! The threshold is 4.6 GiB on 31 GiB of RAM. Looking one interval ahead, poomd scans from the
+//! first check that finds memory near low by the next, and pauses at the first that finds it
+//! low by the next: a runaway is paused before RAM available falls under the threshold at any
+//! rate under about 10 GB/s, the threshold an interval, and before RAM runs out at any rate
+//! under about 20 GB/s. One thread faulting in huge pages reaches 13 GB/s.
+//!
+//! Falls and growth add up over the window, so that a slow leak counts: one that loses 64 MiB
+//! within 10 s, 6.4 MiB/s, is caught; a slower one is as much noise as leak.
+//!
+//! This file only wires the parts together; daemon.zig decides, desktop.zig acts.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const linux = std.os.linux;
+
+const build_options = @import("build_options");
+const clock = @import("linux/clock.zig");
+const Config = @import("config.zig").Config;
+const config_parse = @import("config.zig").parse;
+const ParseOptions = @import("config.zig").ParseOptions;
+const DaemonType = @import("daemon.zig").DaemonType;
+const Desktop = @import("desktop.zig").Desktop;
+const log = @import("log.zig");
+const notifications = @import("dbus/notifications.zig");
+const process = @import("linux/process.zig");
+const state_file = @import("state_file.zig");
+
+/// No segfault handler, and so none of the 256 KiB signal stack it runs on: poomd locks all of
+/// its memory under an 8 MiB limit. A panic still prints its trace; a segfault shows in the
+/// journal as the signal that ended poomd.
+pub const std_options: std.Options = .{
+    .enable_segfault_handler = false,
+    .signal_stack_size = null,
+};
+
+pub fn main() noreturn {
+    const config = config_read();
+    desktop_open(config.cgroup_required);
+    memory_lock();
+    daemon.init(&desktop, &config);
+    state_restore();
+
+    if (build_options.test_switches) {
+        log.info("a build for tests: POOMD_ONLY_CGROUP and POOMD_TEST_ANSWER are read", .{});
+    }
+    log.info("watching: pauses the biggest growers below {d}% of RAM available while it falls", .{
+        config.available_percent_low,
+    });
+    // The watch loop has no end: main returns noreturn, which the compiler holds it to.
+    while (true) {
+        const tick_ms = clock.monotonic_ms();
+        daemon.tick(desktop.events.slice(), tick_ms);
+        desktop.events.clear();
+        assert(daemon.pauses.count <= daemon.pauses.buffer.len);
+        if (daemon.state_dirty) state_save();
+        process.children_reap(children_reaped_max);
+        switch (desktop.wait_until(tick_ms + config.interval_ms)) {
+            .connected => {},
+            .disconnected => exit(.disconnected, "lost the session bus", .{}),
+        }
+    }
+}
+
+const Daemon = DaemonType(Desktop, Desktop.effects, .{
+    .processes_max = 4096,
+    .pauses_max = 16,
+    .spared_max = 64,
+});
+
+const Exit = enum(u8) {
+    disconnected = 1,
+    desktop_missing = 2,
+    memory_unlocked = 3,
+    config_invalid = 4,
+
+    /// Whether a restart cannot mend it, so that systemd must not try: all but a lost bus.
+    fn permanent(code: Exit) bool {
+        return code != .disconnected;
+    }
+};
+
+const call_timeout_us = 5 * std.time.us_per_s;
+const server_attempts_max = 24;
+const server_attempt_interval_ms = 5 * std.time.ms_per_s;
+/// The launchers of the system monitor that one tick collects at most.
+const children_reaped_max = 64;
+
+/// The unit's line that keeps systemd from restarting poomd after a permanent exit.
+const restart_prevent_line = line: {
+    var line: []const u8 = "RestartPreventExitStatus=";
+    var separator: []const u8 = "";
+    for (std.enums.values(Exit)) |code| {
+        if (!code.permanent()) continue;
+        line = line ++ separator ++ std.fmt.comptimePrint("{d}", .{@backingInt(code)});
+        separator = " ";
+    }
+    break :line line ++ "\n";
+};
+
+comptime {
+    // The unit must list exactly the permanent exits: a build fails rather than poomd
+    // restarting in a loop, or staying down when it could have come back.
+    // At the start of a line, so that a commented-out line does not pass.
+    @setEvalBranchQuota(100_000);
+    if (std.mem.indexOf(u8, @embedFile("poomd.service"), "\n" ++ restart_prevent_line) == null) {
+        @compileError("poomd.service must say: " ++ restart_prevent_line);
+    }
+    assert(Daemon.records_max <= state_file.records_max);
+    // Startup waits at most five minutes for the notification server, timeouts included.
+    const attempt_ms_max = server_attempt_interval_ms + call_timeout_us / std.time.us_per_ms;
+    assert(server_attempts_max * attempt_ms_max <= 5 * 60 * std.time.ms_per_s);
+}
+
+var desktop: Desktop = undefined;
+var daemon: Daemon = undefined;
+var records: [Daemon.records_max]state_file.Record = undefined;
+var state_path_buffer: [256]u8 = undefined;
+var state_path_new_buffer: [256 + ".new".len]u8 = undefined;
+var state_path: [:0]const u8 = undefined;
+var state_path_new: [:0]const u8 = undefined;
+
+/// Reads the settings, or refuses to run with a wrong one: a guard misconfigured is worse than
+/// none, since it looks like protection.
+fn config_read() Config {
+    const Environment = struct {
+        pub fn get(_: @This(), name: [*:0]const u8) ?[]const u8 {
+            const value = std.c.getenv(name) orelse return null;
+            return std.mem.span(value);
+        }
+    };
+    const options = ParseOptions{ .test_switches = build_options.test_switches };
+    return switch (config_parse(Environment{}, options)) {
+        .valid => |config| config: {
+            assert(config.interval_ms > 0);
+            assert(config.pauses_per_episode_max > 0);
+            break :config config;
+        },
+        .invalid => |invalid| exit(.config_invalid, "{s}={s} is invalid: {s}", .{
+            invalid.variable, invalid.value, invalid.reason.text(),
+        }),
+    };
+}
+
+/// Connects to the notification server, waiting for it while the session starts, and to the
+/// runtime directory where the state file lives.
+fn desktop_open(cgroup_required: []const u8) void {
+    const client = notifications.Client.open(call_timeout_us) orelse
+        exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
+    for (0..server_attempts_max) |attempt| {
+        if (client.server_check()) break;
+        log.info("no notification server yet (attempt {d} of {d})", .{
+            attempt + 1, server_attempts_max,
+        });
+        clock.sleep_ms(server_attempt_interval_ms);
+    } else {
+        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
+    }
+
+    desktop.init(client, cgroup_required);
+    if (!desktop.subscribe()) {
+        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
+    }
+
+    const runtime_directory = std.mem.span(std.c.getenv("XDG_RUNTIME_DIR") orelse
+        exit(.desktop_missing, "XDG_RUNTIME_DIR is not set", .{}));
+    if (!std.mem.startsWith(u8, runtime_directory, "/")) {
+        exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{runtime_directory});
+    }
+    state_path = std.mem.printSentinel(&state_path_buffer, "{s}/poomd.state", .{
+        runtime_directory,
+    }, 0) catch exit(.config_invalid, "XDG_RUNTIME_DIR is too long", .{});
+    state_path_new = std.mem.printSentinel(&state_path_new_buffer, "{s}.new", .{
+        state_path,
+    }, 0) catch unreachable;
+    assert(state_path[0] == '/');
+    assert(state_path_new.len == state_path.len + ".new".len);
+}
+
+/// Locks poomd's memory, now and as it grows, or refuses to run: unlocked, poomd could be
+/// swapped out exactly when memory runs out, and be too slow to help.
+fn memory_lock() void {
+    const locked = linux.mlockall(.{ .CURRENT = true, .FUTURE = true, .ONFAULT = false });
+    const result = linux.errno(locked);
+    if (result == .SUCCESS) return;
+    desktop.tell(
+        "poomd is not running",
+        "It could not lock its memory, so it could be swapped out exactly when memory runs " ++
+            "out. See journalctl --user --unit poomd.",
+    );
+    exit(.memory_unlocked, "could not lock its memory ({s}); refusing to run", .{
+        @tagName(result),
+    });
+}
+
+fn state_restore() void {
+    const count = state_file.load(state_path, &records);
+    assert(count <= records.len);
+    daemon.restore(records[0..count]);
+    assert(daemon.pauses.count + daemon.spared.count <= count); // Restored only what was there.
+}
+
+fn state_save() void {
+    const count = daemon.records_write(&records);
+    assert(count <= records.len);
+    if (!state_file.save(state_path, state_path_new, records[0..count])) {
+        log.info("could not write {s}", .{state_path});
+    }
+    // A failed write is tried again at the next change, not at every tick.
+    daemon.state_dirty = false;
+}
+
+fn exit(code: Exit, comptime format: []const u8, args: anytype) noreturn {
+    assert(@backingInt(code) != 0); // A refusal never looks like success to systemd.
+    log.info(format, args);
+    std.process.exit(@backingInt(code));
+}
+
+test {
+    // Every file, so that Zig compiles the tests of each: tidy.zig checks that none is missing.
+    _ = @import("config.zig");
+    _ = @import("daemon.zig");
+    _ = @import("daemon_test.zig");
+    _ = @import("dbus/notifications.zig");
+    _ = @import("dbus/sd_bus.zig");
+    _ = @import("desktop.zig");
+    _ = @import("event.zig");
+    _ = @import("linux/clock.zig");
+    _ = @import("linux/process.zig");
+    _ = @import("linux/process_scan.zig");
+    _ = @import("linux/procfs.zig");
+    _ = @import("log.zig");
+    _ = @import("policy.zig");
+    _ = @import("question.zig");
+    _ = @import("state_file.zig");
+    _ = @import("stdx/bounded_array.zig");
+}

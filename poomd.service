@@ -1,0 +1,40 @@
+# poomd's user unit. `zig build --prefix ~/.local` installs poomd where ExecStart expects it, and
+# this file in ~/.local/share/systemd/user, where systemd looks for user units.
+[Unit]
+Description=poomd: pauses the process filling memory, and asks what to do with it
+Documentation=https://github.com/OmarAlJarrah/poomd
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/poomd
+# The desktop's own slice: poomd never pauses anything there, and is part of the desktop.
+Slice=session.slice
+Restart=on-failure
+RestartSec=5s
+# 2: no session bus or notification server; 3: memory not locked; 4: invalid settings. A restart
+# cannot fix any of them, so systemd does not try.
+RestartPreventExitStatus=2 3 4
+# poomd locks all of its memory, about 6 MiB, and refuses to run when it cannot.
+LimitMEMLOCK=8M
+# All that poomd needs: a service's system calls, Unix sockets for the bus, and no memory that is
+# both written and run. A user unit may set these because NoNewPrivileges is set. systemd-run,
+# which starts the system monitor as a service of its own, runs under them too; the monitor
+# does not.
+NoNewPrivileges=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+UMask=0077
+# Settings, with their defaults:
+# Environment=POOMD_LOW_PERCENT=15
+# Environment=POOMD_INTERVAL_MS=500
+
+[Install]
+WantedBy=graphical-session.target

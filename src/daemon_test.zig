@@ -1,0 +1,600 @@
+//! The daemon against a simulated system: each test plays one scenario tick by tick, and checks
+//! what the daemon did to the processes and the notifications.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const testing = std.testing;
+
+const BoundedArrayType = @import("stdx/bounded_array.zig").BoundedArrayType;
+const Config = @import("config.zig").Config;
+const config_default = @import("config.zig").default;
+const DaemonType = @import("daemon.zig").DaemonType;
+const EffectsType = @import("daemon.zig").EffectsType;
+const Event = @import("event.zig").Event;
+const process = @import("linux/process.zig");
+const procfs = @import("linux/procfs.zig");
+const Process = @import("linux/process_scan.zig").Process;
+const state_file = @import("state_file.zig");
+
+const mib = 1024 * 1024;
+const gib = 1024 * mib;
+
+/// 15% of the simulated 32 GiB is 4.8 GiB: 6 GiB available is near low, 4 GiB is low.
+const available_near_bytes = 6 * gib;
+const available_low_bytes = 4 * gib;
+
+const Daemon = DaemonType(Simulation, Simulation.effects, .{
+    .processes_max = 8,
+    .pauses_max = 4,
+    .spared_max = 4,
+});
+
+const config_test: Config = config: {
+    var config = config_default;
+    config.pauses_per_episode_max = 2;
+    break :config config;
+};
+
+const Simulation = struct {
+    memory: procfs.Memory,
+    processes: BoundedArrayType(Simulated, 8),
+    /// Whether a stop stays on its way, the process still running, until `stops_deliver`.
+    stops_delayed: bool,
+    /// Whether every signal fails, though the processes are there.
+    signals_fail: bool,
+    request_last: u64,
+    closes: BoundedArrayType(u32, 16),
+    signals: BoundedArrayType(Signaled, 16),
+
+    const Simulated = struct {
+        process: Process,
+        state: process.State,
+        admitted: bool,
+        stop_pending: bool,
+    };
+
+    const Signaled = struct { pid: i32, signal: process.Signal };
+
+    const effects = EffectsType(Simulation){
+        .memory_read = memory_read,
+        .processes_scan = processes_scan,
+        .process_state = process_state,
+        .process_admitted = process_admitted,
+        .process_signal = process_signal,
+        .question_send = question_send,
+        .question_close = question_close,
+        .monitor_open = monitor_open,
+    };
+
+    const empty = Simulation{
+        .memory = .{ .ram_bytes_total = 32 * gib, .ram_bytes_available = 0, .swap_bytes_free = 0 },
+        .processes = .empty,
+        .stops_delayed = false,
+        .signals_fail = false,
+        .request_last = 0,
+        .closes = .empty,
+        .signals = .empty,
+    };
+
+    fn process_add(simulation: *Simulation, pid: i32, size_bytes: u64) void {
+        assert(pid > 0);
+        var entry = Process{
+            .identity = .{ .pid = pid, .start_ticks = 1000 + @as(u64, @intCast(pid)) },
+            .size_bytes = size_bytes,
+            .name_length = 4,
+            .name = @splat(0),
+        };
+        @memcpy(entry.name[0..4], "test");
+        simulation.processes.push(.{
+            .process = entry,
+            .state = .running,
+            .admitted = true,
+            .stop_pending = false,
+        });
+    }
+
+    fn get(simulation: *Simulation, pid: i32) *Simulated {
+        for (simulation.processes.slice_mutable()) |*simulated| {
+            if (simulated.process.identity.pid == pid) return simulated;
+        }
+        unreachable; // The scenario added it.
+    }
+
+    fn identity_of(simulation: *Simulation, pid: i32) process.Identity {
+        return simulation.get(pid).process.identity;
+    }
+
+    fn grow(simulation: *Simulation, pid: i32, growth_bytes: u64) void {
+        simulation.get(pid).process.size_bytes += growth_bytes;
+    }
+
+    fn available_set(simulation: *Simulation, available_bytes: u64) void {
+        assert(available_bytes <= simulation.memory.ram_bytes_total);
+        simulation.memory.ram_bytes_available = available_bytes;
+    }
+
+    fn stops_deliver(simulation: *Simulation) void {
+        for (simulation.processes.slice_mutable()) |*simulated| {
+            if (simulated.stop_pending) simulated.state = .stopped;
+            simulated.stop_pending = false;
+        }
+    }
+
+    /// A SIGCONT that arrives before a pending stop took effect, and cancels it.
+    fn stop_cancel(simulation: *Simulation, pid: i32) void {
+        const simulated = simulation.get(pid);
+        assert(simulated.stop_pending);
+        simulated.stop_pending = false;
+        simulated.state = .running;
+    }
+
+    fn signaled_count(simulation: *const Simulation, pid: i32, signal: process.Signal) u32 {
+        var count: u32 = 0;
+        for (simulation.signals.slice()) |signaled| {
+            if (signaled.pid != pid) continue;
+            if (signaled.signal == signal) count += 1;
+        }
+        return count;
+    }
+
+    fn closed(simulation: *const Simulation, notification_id: u32) bool {
+        return std.mem.indexOfScalar(u32, simulation.closes.slice(), notification_id) != null;
+    }
+
+    fn find(simulation: *Simulation, identity: process.Identity) ?*Simulated {
+        for (simulation.processes.slice_mutable()) |*simulated| {
+            if (simulated.process.identity.eql(identity)) return simulated;
+        }
+        return null;
+    }
+
+    fn memory_read(simulation: *Simulation) ?procfs.Memory {
+        return simulation.memory;
+    }
+
+    /// Like the real scan: running processes that qualify, never stopped ones.
+    fn processes_scan(simulation: *Simulation, table: []Process) u32 {
+        var count: u32 = 0;
+        for (simulation.processes.slice()) |simulated| {
+            if (simulated.state != .running) continue;
+            if (!simulated.admitted) continue;
+            table[count] = simulated.process;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn process_state(simulation: *Simulation, identity: process.Identity) process.State {
+        const simulated = simulation.find(identity) orelse return .gone;
+        return simulated.state;
+    }
+
+    fn process_admitted(simulation: *Simulation, identity: process.Identity) bool {
+        const simulated = simulation.find(identity) orelse return false;
+        return simulated.admitted;
+    }
+
+    fn process_signal(
+        simulation: *Simulation,
+        identity: process.Identity,
+        signal: process.Signal,
+    ) bool {
+        const simulated = simulation.find(identity) orelse return false;
+        if (simulated.state == .gone) return false;
+        if (simulation.signals_fail) return false;
+        simulation.signals.push(.{ .pid = identity.pid, .signal = signal });
+        switch (signal) {
+            .stop => if (simulation.stops_delayed) {
+                simulated.stop_pending = true;
+            } else {
+                simulated.state = .stopped;
+            },
+            .kill => simulated.state = .gone,
+            .@"resume" => simulated.state = .running,
+        }
+        return true;
+    }
+
+    fn question_send(simulation: *Simulation, subject: *const Process) ?u64 {
+        assert(subject.identity.pid > 0);
+        simulation.request_last += 1;
+        return simulation.request_last;
+    }
+
+    fn question_close(simulation: *Simulation, notification_id: u32) void {
+        simulation.closes.push(notification_id);
+    }
+
+    fn monitor_open(_: *Simulation) void {}
+};
+
+/// The start of most scenarios: memory near low, then low and falling while process 100 grows
+/// by 1 GiB, which pauses it and asks about it with request 1.
+fn scenario_pause(simulation: *Simulation, daemon: *Daemon) !void {
+    simulation.process_add(50, 2 * gib); // Large, but steady.
+    simulation.process_add(100, 1 * gib);
+    daemon.init(simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    try testing.expectEqual(0, daemon.pauses.count);
+
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(1, daemon.pauses.count);
+    // Twice when the stop is still on its way: the pause sends it, and its first tend again.
+    const stops_expected: u32 = if (simulation.stops_delayed) 2 else 1;
+    try testing.expectEqual(stops_expected, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(0, simulation.signaled_count(50, .stop));
+    try testing.expectEqual(1, simulation.request_last);
+}
+
+fn tick_with(daemon: *Daemon, event: Event, now_ms: u64) void {
+    daemon.tick(&.{event}, now_ms);
+}
+
+test "a grower is paused, asked about, and killed on the answer" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    // The notification's ID goes into the state file, so that a restart can close it.
+    daemon.state_dirty = false;
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    try testing.expectEqual(7, daemon.pauses.get(0).notification_id);
+    try testing.expect(daemon.state_dirty);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(0, daemon.pauses.count);
+    try testing.expect(simulation.closed(7));
+}
+
+test "resume spares the process: it is not paused again however it grows" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
+    try testing.expectEqual(0, daemon.pauses.count);
+    try testing.expectEqual(1, daemon.spared.count);
+
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes - 1 * gib);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(0, daemon.pauses.count);
+}
+
+test "a process resumed elsewhere is spared, and its notification closed" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    simulation.get(100).state = .running; // Someone sent SIGCONT.
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(0, daemon.pauses.count);
+    try testing.expectEqual(1, daemon.spared.count);
+    try testing.expect(simulation.closed(7));
+}
+
+test "a stop still on its way is not taken for a resume" {
+    var simulation = Simulation.empty;
+    simulation.stops_delayed = true;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    // Still running, but never seen stopped: the stop has not arrived yet.
+    daemon.tick(&.{}, 1000);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(0, daemon.spared.count);
+
+    simulation.stops_deliver();
+    daemon.tick(&.{}, 1500);
+    try testing.expect(daemon.pauses.get(0).stopped_seen);
+    try testing.expectEqual(0, daemon.spared.count);
+}
+
+test "a stop that a SIGCONT cancelled before it took effect is sent again" {
+    var simulation = Simulation.empty;
+    simulation.stops_delayed = true;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    // Something resumed the process before poomd saw it stopped: the pause holds, and poomd
+    // stops it again, rather than leave it running behind a notification that says paused.
+    simulation.stop_cancel(100);
+    daemon.tick(&.{}, 1000);
+    try testing.expectEqual(3, simulation.signaled_count(100, .stop));
+    simulation.stops_deliver();
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(.stopped, simulation.get(100).state);
+    try testing.expect(daemon.pauses.get(0).stopped_seen);
+    try testing.expectEqual(0, daemon.spared.count);
+}
+
+test "an answer whose signal fails keeps the process paused, and asks again later" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    // Neither answer can be carried out: the process stays stopped, and stays poomd's to ask
+    // about, its notification taken off the screen.
+    simulation.signals_fail = true;
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(0, daemon.spared.count);
+    try testing.expect(simulation.closed(7));
+    try testing.expectEqual(.stopped, simulation.get(100).state);
+
+    // Asked again after the repeat interval, and the kill goes through this time.
+    simulation.signals_fail = false;
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    try testing.expectEqual(2, simulation.request_last);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 8 } }, 40_000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .kill } }, 40_500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(0, daemon.pauses.count);
+}
+
+test "after the notification server restarts, the question is asked again at once" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    tick_with(&daemon, .server_change, 1500);
+    try testing.expectEqual(2, simulation.request_last);
+    try testing.expectEqual(2, daemon.pauses.get(0).request);
+    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+}
+
+test "a notification closed unanswered is asked again after the repeat interval" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, 1500);
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms - 1);
+    try testing.expectEqual(1, simulation.request_last);
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    try testing.expectEqual(2, simulation.request_last);
+}
+
+test "a reply about a pause that ended closes its notification" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+
+    simulation.get(100).state = .gone; // Killed by someone else while the question was on its way.
+    daemon.tick(&.{}, 1000);
+    try testing.expectEqual(0, daemon.pauses.count);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1500);
+    try testing.expect(simulation.closed(7));
+}
+
+test "no more pauses than an episode allows, until memory recovers" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    for ([_]i32{ 100, 101, 102 }) |pid| simulation.process_add(pid, 1 * gib);
+    daemon.init(&simulation, &config_test);
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+
+    // Each tick, another process grows while memory falls: two pauses, then no third.
+    for ([_]i32{ 100, 101, 102 }, 1..) |pid, step| {
+        simulation.grow(pid, 1 * gib);
+        simulation.available_set(available_low_bytes - (step - 1) * gib);
+        daemon.tick(&.{}, step * 500);
+    }
+    try testing.expectEqual(config_test.pauses_per_episode_max, daemon.pauses.count);
+    try testing.expectEqual(0, simulation.signaled_count(102, .stop));
+
+    // Memory recovers, then runs low again: a new episode, which may pause again.
+    simulation.available_set(20 * gib);
+    daemon.tick(&.{}, 2000);
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 2500);
+    simulation.grow(102, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 3000);
+    try testing.expectEqual(1, simulation.signaled_count(102, .stop));
+}
+
+test "restore adopts the stopped processes it admits, spares running ones, drops the rest" {
+    var simulation = Simulation.empty;
+    for ([_]i32{ 50, 100, 101, 102 }) |pid| simulation.process_add(pid, 1 * gib);
+    simulation.get(100).state = .stopped;
+    simulation.get(101).state = .stopped;
+    simulation.get(101).admitted = false; // Outside the filter: never touched.
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    const gone = process.Identity{ .pid = 999, .start_ticks = 1 };
+    const records = [_]state_file.Record{
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 9 } },
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(101).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(102).process, .notification_id = 0 } },
+        .{ .spared = simulation.identity_of(50) },
+        .{ .spared = gone },
+    };
+    daemon.restore(&records);
+    try testing.expect(simulation.closed(9)); // The previous run's notification.
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expect(daemon.pauses.get(0).process.identity.eql(simulation.identity_of(100)));
+    try testing.expectEqual(2, daemon.spared.count); // 102, which runs, and 50.
+
+    // The adopted pause is asked about at once, and what was restored is written back.
+    simulation.available_set(20 * gib);
+    daemon.tick(&.{}, 0);
+    try testing.expectEqual(1, simulation.request_last);
+    var written: [Daemon.records_max]state_file.Record = undefined;
+    try testing.expectEqual(3, daemon.records_write(&written));
+}
+
+test "restore: a process listed both paused and spared is paused, and a kill answer kills it" {
+    // An edited file may list the spared line first; the pause still wins, since the process is
+    // stopped, and a spared one that the filter does not admit is dropped.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 100, 101 }) |pid| simulation.process_add(pid, 1 * gib);
+    simulation.get(100).state = .stopped;
+    simulation.get(101).admitted = false;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+    const records = [_]state_file.Record{
+        .{ .spared = simulation.identity_of(100) },
+        .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
+        .{ .spared = simulation.identity_of(101) },
+    };
+    daemon.restore(&records);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(0, daemon.spared.count);
+
+    simulation.available_set(20 * gib);
+    daemon.tick(&.{}, 0);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 500);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .kill } }, 1000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .kill));
+    try testing.expectEqual(0, daemon.pauses.count);
+}
+
+test "a runaway too fast for the near band is paused one interval ahead of memory turning low" {
+    // 6 GiB an interval, 12 GiB/s: memory goes from far to under twice the threshold in one
+    // interval, and from there to nothing in the next. Looking one interval ahead at the rate
+    // it falls, poomd scans from the first fall and pauses at the second, with 8 GiB left.
+    var simulation = Simulation.empty;
+    simulation.process_add(50, 2 * gib);
+    simulation.process_add(100, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(20 * gib);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 6 * gib);
+    simulation.available_set(14 * gib);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(0, daemon.pauses.count);
+    simulation.grow(100, 6 * gib);
+    simulation.available_set(8 * gib);
+    daemon.tick(&.{}, 1000);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(0, simulation.signaled_count(50, .stop));
+}
+
+test "a slow leak is paused once it adds up within the window" {
+    // 8 MiB an interval, while memory falls 16 MiB an interval: too little for any one
+    // interval, but past both minimums within the window, after four intervals.
+    var simulation = Simulation.empty;
+    simulation.process_add(50, 2 * gib);
+    simulation.process_add(100, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    var available_bytes: u64 = available_low_bytes;
+    simulation.available_set(available_bytes);
+    daemon.tick(&.{}, 0);
+    for (1..5) |step| {
+        try testing.expectEqual(0, daemon.pauses.count);
+        simulation.grow(100, 8 * mib);
+        available_bytes -= 16 * mib;
+        simulation.available_set(available_bytes);
+        daemon.tick(&.{}, step * 500);
+    }
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(0, simulation.signaled_count(50, .stop));
+}
+
+test "a leak slower than the window can tell from noise is left alone" {
+    // 1 MiB an interval, memory falling 2 MiB an interval: 40 MiB a window, under the 64 MiB
+    // that make a fall. The window starts afresh every 10 s, so the fall never adds up.
+    var simulation = Simulation.empty;
+    simulation.process_add(100, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    var available_bytes: u64 = available_low_bytes;
+    for (0..120) |step| {
+        simulation.available_set(available_bytes);
+        daemon.tick(&.{}, step * 500);
+        simulation.grow(100, 1 * mib);
+        available_bytes -= 2 * mib;
+    }
+    try testing.expectEqual(0, daemon.pauses.count);
+}
+
+test "growers alike are paused together, in one interval" {
+    // Test workers side by side: three grow by 1, 0.8 and 0.6 GiB in the same interval, and are
+    // paused at once. A fourth grew less than half as much as the biggest: it is no runaway.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 50, 100, 101, 102, 103 }) |pid| simulation.process_add(pid, 1 * gib);
+    var config = config_test;
+    config.pauses_per_episode_max = 4;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.grow(101, 800 * mib);
+    simulation.grow(102, 600 * mib);
+    simulation.grow(103, 200 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(3, daemon.pauses.count);
+    for ([_]i32{ 100, 101, 102 }) |pid| {
+        try testing.expectEqual(1, simulation.signaled_count(pid, .stop));
+    }
+    try testing.expectEqual(0, simulation.signaled_count(103, .stop));
+    try testing.expectEqual(0, simulation.signaled_count(50, .stop));
+    try testing.expectEqual(3, simulation.request_last);
+}
+
+test "growers alike are paused together only as far as the episode allows" {
+    // Two pauses an episode: of three growers alike, the two biggest.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 100, 101, 102 }) |pid| simulation.process_add(pid, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 900 * mib);
+    simulation.grow(101, 1 * gib);
+    simulation.grow(102, 800 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(2, daemon.pauses.count);
+    try testing.expectEqual(1, simulation.signaled_count(101, .stop));
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(0, simulation.signaled_count(102, .stop));
+}
+
+test "after a pause, the fall it stopped is not pinned on a bystander" {
+    // The runaway took 2 GiB, and a bystander 40 MiB, too little beside it to be paused with
+    // it. Once the runaway is paused, memory holds: the window starts afresh, and the bystander
+    // is not paused for the fall the runaway caused.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 100, 101 }) |pid| simulation.process_add(pid, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 2 * gib);
+    simulation.grow(101, 40 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(1, daemon.pauses.count);
+    daemon.tick(&.{}, 1000);
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(1, daemon.pauses.count);
+    try testing.expectEqual(0, simulation.signaled_count(101, .stop));
+}
