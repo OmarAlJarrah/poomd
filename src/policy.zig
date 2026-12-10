@@ -80,6 +80,34 @@ pub const Spared = struct {
     size_bytes_resumed: u64,
 };
 
+/// How long Quit waits for a process to exit after SIGTERM before sending SIGKILL.
+pub const quit_grace_ms = 5 * std.time.ms_per_s;
+/// How long after a quitting process's deadline a restart still honours the user's Quit answer.
+pub const quit_restore_window_ms = 60 * std.time.ms_per_s;
+
+pub const QuitVerdict = enum { wait, quit, kill_late, kill_growing };
+
+pub const QuitCheck = struct {
+    size_bytes_start: u64,
+    /// Null when the process is gone (a zombie included).
+    size_bytes_now: ?u64,
+    now_ms: u64,
+    deadline_ms: u64,
+    growth_bytes_min: u64,
+};
+
+/// Decides what to do with a quitting process on one check: gone means it quit, growth past the
+/// threshold kills it at once, passing its deadline kills it, and otherwise it waits.
+pub fn quit_verdict(check: QuitCheck) QuitVerdict {
+    assert(check.growth_bytes_min > 0);
+    const size_now = check.size_bytes_now orelse return .quit;
+    if (size_now >= check.size_bytes_start) {
+        if (size_now - check.size_bytes_start >= check.growth_bytes_min) return .kill_growing;
+    }
+    if (check.now_ms >= check.deadline_ms) return .kill_late;
+    return .wait;
+}
+
 /// The size from which a spared process may be paused again: the larger of twice its size at
 /// the resume and that size plus 1 GiB, saturating.
 pub fn mark_bytes(size_bytes_resumed: u64) u64 {
@@ -184,7 +212,7 @@ pub const GrowerSearch = struct {
     sizes_bytes_start: []const u64,
     /// Processes resumed by the user, skipped while below their marks.
     spared: []const Spared,
-    /// Processes already paused: never chosen again while paused.
+    /// Processes already paused or quitting: never chosen.
     excluded: []const Identity,
     growth_bytes_min: u64,
 };
@@ -192,7 +220,7 @@ pub const GrowerSearch = struct {
 /// The processes to pause, into `growers` as indexes into `processes`, biggest first, and how
 /// many: the one that grew the most since the window started, by at least `growth_bytes_min`,
 /// and every other that grew at least half as much, as many as `growers` holds. Processes
-/// spared or paused already are never chosen: the greedy choice among the rest.
+/// spared below their marks or excluded are never chosen: the greedy choice among the rest.
 pub fn growers_find(search: GrowerSearch, growers: []u32) u32 {
     assert(growers.len > 0);
     assert(search.growth_bytes_min > 0);
@@ -342,6 +370,57 @@ test groups_split {
     try testing.expectEqual(0, groups_split(&processes, &.{}, &groups));
     try testing.expectEqual(1, groups_split(&processes, &.{2}, groups[0..1]));
     try testing.expectEqual(0, groups[0]);
+}
+
+test quit_verdict {
+    // Gone quits; growing by growth_bytes_min kills immediately; reaching the deadline kills
+    // late; staying below growth and before the deadline waits.
+    const start = 1 * gib;
+    const min_growth = 32 * mib;
+    const deadline = 5000;
+    try testing.expectEqual(.quit, quit_verdict(.{
+        .size_bytes_start = start,
+        .size_bytes_now = null,
+        .now_ms = 1000,
+        .deadline_ms = deadline,
+        .growth_bytes_min = min_growth,
+    }));
+    try testing.expectEqual(.wait, quit_verdict(.{
+        .size_bytes_start = start,
+        .size_bytes_now = start + min_growth - 1,
+        .now_ms = deadline - 1,
+        .deadline_ms = deadline,
+        .growth_bytes_min = min_growth,
+    }));
+    try testing.expectEqual(.kill_late, quit_verdict(.{
+        .size_bytes_start = start,
+        .size_bytes_now = start + min_growth - 1,
+        .now_ms = deadline,
+        .deadline_ms = deadline,
+        .growth_bytes_min = min_growth,
+    }));
+    try testing.expectEqual(.kill_late, quit_verdict(.{
+        .size_bytes_start = start,
+        .size_bytes_now = start,
+        .now_ms = deadline + 1,
+        .deadline_ms = deadline,
+        .growth_bytes_min = min_growth,
+    }));
+    try testing.expectEqual(.kill_growing, quit_verdict(.{
+        .size_bytes_start = start,
+        .size_bytes_now = start + min_growth,
+        .now_ms = 1000,
+        .deadline_ms = deadline,
+        .growth_bytes_min = min_growth,
+    }));
+    // Shrinking before deadline waits without underflow.
+    try testing.expectEqual(.wait, quit_verdict(.{
+        .size_bytes_start = start,
+        .size_bytes_now = 0,
+        .now_ms = 1000,
+        .deadline_ms = deadline,
+        .growth_bytes_min = min_growth,
+    }));
 }
 
 test mark_bytes {

@@ -86,7 +86,7 @@ pub const Invalid = struct {
         above_maximum,
         empty,
         needs_only_cgroup,
-        not_kill_or_resume,
+        not_quit_or_resume,
         test_build_only,
 
         pub fn text(reason: Reason) []const u8 {
@@ -96,7 +96,7 @@ pub const Invalid = struct {
                 .above_maximum => "above the maximum",
                 .empty => "empty",
                 .needs_only_cgroup => "only allowed with POOMD_ONLY_CGROUP",
-                .not_kill_or_resume => "neither kill nor resume",
+                .not_quit_or_resume => "neither quit nor resume",
                 .test_build_only => "only read by a build for tests, with -Dtest-switches",
             };
         }
@@ -157,7 +157,7 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
             return invalid_result("POOMD_TEST_ANSWER", text, .needs_only_cgroup);
         }
         config.answer_automatic = answer_automatic_parse(text) orelse
-            return invalid_result("POOMD_TEST_ANSWER", text, .not_kill_or_resume);
+            return invalid_result("POOMD_TEST_ANSWER", text, .not_quit_or_resume);
     }
     return .{ .valid = config };
 }
@@ -193,7 +193,7 @@ fn number_parse(
 fn answer_automatic_parse(text: []const u8) ?Answer {
     const answer = std.meta.stringToEnum(Answer, text) orelse return null;
     return switch (answer) {
-        .kill, .@"resume" => answer,
+        .quit, .@"resume" => answer,
         .monitor => null,
     };
 }
@@ -255,7 +255,7 @@ test "parse: invalid values are refused, with the reason" {
         .{ .name = "POOMD_INTERVAL_MS", .value = "10001", .reason = .above_maximum },
         .{ .name = "POOMD_INTERVAL_MS", .value = "99999999999", .reason = .above_maximum },
         .{ .name = "POOMD_ONLY_CGROUP", .value = "", .reason = .empty },
-        .{ .name = "POOMD_TEST_ANSWER", .value = "kill", .reason = .needs_only_cgroup },
+        .{ .name = "POOMD_TEST_ANSWER", .value = "quit", .reason = .needs_only_cgroup },
     };
     for (cases) |case| {
         const result = parse(EnvironmentTest{ .variables = &.{
@@ -268,7 +268,12 @@ test "parse: invalid values are refused, with the reason" {
         .{ .name = "POOMD_ONLY_CGROUP", .value = "probe" },
         .{ .name = "POOMD_TEST_ANSWER", .value = "monitor" },
     } }, .{ .test_switches = true });
-    try std.testing.expectEqual(.not_kill_or_resume, monitor.invalid.reason);
+    try std.testing.expectEqual(.not_quit_or_resume, monitor.invalid.reason);
+    const old_kill = parse(EnvironmentTest{ .variables = &.{
+        .{ .name = "POOMD_ONLY_CGROUP", .value = "probe" },
+        .{ .name = "POOMD_TEST_ANSWER", .value = "kill" },
+    } }, .{ .test_switches = true });
+    try std.testing.expectEqual(.not_quit_or_resume, old_kill.invalid.reason);
 }
 
 test "parse: a build for users refuses the test switches" {

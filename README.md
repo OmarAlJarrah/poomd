@@ -6,8 +6,12 @@ When RAM available falls below 15% and keeps falling, poomd pauses the process t
 in the last few seconds (SIGSTOP), with any that grew alike, and the next ones if memory still
 falls. A paused process keeps the memory it has but takes no more. Workers with the same name
 paused together appear in one notification that lists each member's growth, its command line,
-working directory, application and how much RAM is left, and offers **Kill it** (**Kill all**),
-**Resume** (**Resume all**) or **Open System Monitor**, staying until you answer.
+working directory, application and how much RAM is left, and offers **Quit** (**Quit all**),
+**Resume** (**Resume all**) or **Open System Monitor**, staying until you answer. **Quit** sends
+SIGTERM then SIGCONT, gives each process 5 seconds to exit cleanly, and sends SIGKILL if it does
+not quit in time or grows by 32 MiB while quitting. Once Quit or Resume takes effect, a short
+notification reports what happened (or the size at which a resumed process will be asked about
+again).
 
 It is a small daemon for a Linux desktop session, written in Zig, that locks its own memory and
 allocates nothing while it runs.
@@ -87,9 +91,10 @@ what it was at the resume (and at least 1 GiB more), while memory is low and fal
 again sets a new mark.
 
 A process is identified by its PID and start time, and signalled through a pidfd, so a PID the
-kernel has reused is never signalled. What is paused is recorded in
+kernel has reused is never signalled. Paused, quitting and spared processes are recorded in
 `$XDG_RUNTIME_DIR/poomd.state`, so a restart of poomd asks again about the processes it left
-paused. Stopping poomd leaves them paused; starting it again asks about them.
+paused and honours pending Quit deadlines within 60 seconds. Stopping poomd leaves paused
+processes paused; starting it again asks about them.
 
 ## It refuses to run when
 

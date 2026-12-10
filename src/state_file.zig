@@ -1,9 +1,10 @@
 //! The state file: what is paused and what was spared, one record a line, so that a restart
 //! neither orphans a paused process nor pauses a spared one again.
 //!
-//! "paused PID START SIZE NOTIFICATION NAME" records a paused process, and "spared PID START
-//! SIZE NAME" a process the user resumed, with its size at the resume. The name comes last
-//! because it may hold spaces.
+//! "paused PID START SIZE NOTIFICATION NAME" records a paused process, "quitting PID START SIZE
+//! DEADLINE_MS NAME" records a process in Quit's grace period, and "spared PID START SIZE NAME"
+//! records a process the user resumed, with its size at the resume. The name comes last because
+//! it may hold spaces.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,6 +19,8 @@ const name_length_max = process_scan.name_length_max;
 
 pub const Record = union(enum) {
     paused: struct { process: Process, notification_id: u32 },
+    /// A process sent SIGTERM and SIGCONT, tracked to its monotonic `deadline_ms`.
+    quitting: struct { process: Process, deadline_ms: u64 },
     /// Its size is the size at the resume, which sets the doubling mark.
     spared: struct { process: Process },
 };
@@ -28,8 +31,12 @@ pub const records_max = 128;
 /// The longest line of each kind: the keyword, the numbers at their widest, the spaces between,
 /// the name, and the newline.
 const paused_line_length_max = "paused".len + 10 + 20 + 20 + 10 + name_length_max + 6;
+const quitting_line_length_max = "quitting".len + 10 + 20 + 20 + 20 + name_length_max + 6;
 const spared_line_length_max = "spared".len + 10 + 20 + 20 + name_length_max + 5;
-const line_length_max: u32 = @max(paused_line_length_max, spared_line_length_max);
+const line_length_max: u32 = @max(
+    paused_line_length_max,
+    @max(quitting_line_length_max, spared_line_length_max),
+);
 const text_length_max = records_max * line_length_max;
 
 var text_buffer: [text_length_max + 1]u8 = undefined;
@@ -110,6 +117,19 @@ pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
                 process.name_slice(),
             }) catch unreachable;
         },
+        .quitting => |quitting| line: {
+            const process = &quitting.process;
+            assert(process.identity.pid > 0);
+            assert(process.name_length > 0);
+            assert(std.mem.indexOfScalar(u8, process.name_slice(), '\n') == null);
+            break :line std.fmt.bufPrint(buffer, "quitting {d} {d} {d} {d} {s}\n", .{
+                process.identity.pid,
+                process.identity.start_ticks,
+                process.size_bytes,
+                quitting.deadline_ms,
+                process.name_slice(),
+            }) catch unreachable;
+        },
         .spared => |spared| line: {
             const process = &spared.process;
             assert(process.identity.pid > 0);
@@ -142,6 +162,12 @@ pub fn line_decode(line: []const u8) ?Record {
         const size_bytes = number_parse(u64, fields.next()) orelse return null;
         const process = process_decode(identity, size_bytes, fields.rest()) orelse return null;
         return .{ .spared = .{ .process = process } };
+    }
+    if (std.mem.eql(u8, keyword, "quitting")) {
+        const size_bytes = number_parse(u64, fields.next()) orelse return null;
+        const deadline_ms = number_parse(u64, fields.next()) orelse return null;
+        const process = process_decode(identity, size_bytes, fields.rest()) orelse return null;
+        return .{ .quitting = .{ .process = process, .deadline_ms = deadline_ms } };
     }
     if (!std.mem.eql(u8, keyword, "paused")) return null;
 
@@ -242,6 +268,7 @@ fn process_test(name: []const u8) Process {
 test "line_encode and line_decode: what is written reads back the same" {
     const records = [_]Record{
         .{ .paused = .{ .process = process_test("Isolated Web Co"), .notification_id = 17 } },
+        .{ .quitting = .{ .process = process_test("Isolated Web Co"), .deadline_ms = 55_000 } },
         .{ .spared = .{ .process = process_test("Isolated Web Co") } },
     };
     var buffer: [line_length_max]u8 = undefined;
@@ -255,6 +282,13 @@ test "line_encode and line_decode: what is written reads back the same" {
                 try testing.expectEqual(paused.process.identity, process.identity);
                 try testing.expectEqual(paused.process.size_bytes, process.size_bytes);
                 try testing.expectEqual(17, decoded.paused.notification_id);
+                try testing.expectEqualStrings("Isolated Web Co", process.name_slice());
+            },
+            .quitting => |quitting| {
+                const process = decoded.quitting.process;
+                try testing.expectEqual(quitting.process.identity, process.identity);
+                try testing.expectEqual(quitting.process.size_bytes, process.size_bytes);
+                try testing.expectEqual(55_000, decoded.quitting.deadline_ms);
                 try testing.expectEqualStrings("Isolated Web Co", process.name_slice());
             },
             .spared => |spared| {
@@ -292,6 +326,9 @@ test "line_decode: malformed lines and legacy spared lines are refused" {
         "spared 1 2", // Legacy format without size and name is rejected.
         "spared 1 2 3",
         "spared 1 2 3 sixteen_letters_",
+        "quitting 1 2 3",
+        "quitting 1 2 3 4",
+        "quitting 1 2 3 x name",
         "resumed 1 2",
     };
     for (malformed) |line| try testing.expectEqual(null, line_decode(line));
@@ -322,8 +359,13 @@ test "line_encode: the longest lines fit, at the widest numbers" {
         .process = process,
         .notification_id = std.math.maxInt(u32),
     } };
+    const quitting = Record{ .quitting = .{
+        .process = process,
+        .deadline_ms = std.math.maxInt(u64),
+    } };
     const spared = Record{ .spared = .{ .process = process } };
     var buffer: [line_length_max]u8 = undefined;
     try testing.expect(line_encode(&paused, &buffer).len <= paused_line_length_max);
+    try testing.expect(line_encode(&quitting, &buffer).len <= quitting_line_length_max);
     try testing.expect(line_encode(&spared, &buffer).len <= spared_line_length_max);
 }

@@ -31,7 +31,7 @@ pub const Notification = struct {
     body: [:0]const u8,
     actions: []const Action,
     urgency: Urgency,
-    /// 0 keeps the notification until it is closed.
+    /// -1 uses the server's default timeout; 0 keeps the notification until it is closed.
     expire_timeout_ms: i32,
 };
 
@@ -197,6 +197,15 @@ pub const Client = struct {
             assert(removed.cookie == cookie);
             return;
         }
+    }
+
+    /// Sends a notification and asks for no reply: for an outcome or watch-only note.
+    pub fn notify_post(client: *const Client, notification: *const Notification) bool {
+        assert(notification.actions.len == 0);
+        const message = client.notify_message(notification) orelse return false;
+        defer _ = sd_bus.sd_bus_message_unref(message);
+        // A null cookie marks the unsealed message NO_REPLY_EXPECTED so the server need not reply.
+        return sd_bus.sd_bus_send(client.bus, message, null) >= 0;
     }
 
     /// Shows a notification and waits until the server took it, returning its ID: for the last

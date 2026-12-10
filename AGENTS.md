@@ -101,7 +101,8 @@ Every change keeps these; each is there for a reason in the README.
 - **The desktop comes first.** Only processes in the user manager's `app.slice` and
   `background.slice` qualify, minus the terminals and multiplexers in `names_protected`. Never
   widen this to `session.slice`, or to a whole cgroup: one Alacritty unit holds every terminal.
-- **Pause, then ask.** poomd never kills on its own. It kills only on the user's answer.
+- **Pause, then ask.** poomd never kills on its own. It sends SIGTERM/SIGKILL only on the user's
+  Quit answer, including the SIGKILL after Quit's 5 s grace period or growth while quitting.
 - **Act early.** It acts while RAM is still free and falling, before the desktop is swapped out.
 - **Fixed memory, locked.** No allocation at all. Every buffer is static, with a size checked at
   compile time. `mlockall` failing is a refusal to run, not a warning.
@@ -251,7 +252,7 @@ freezes until the kernel's OOM killer acts.
 2. Start a private bus, `dbus-daemon --session --address=unix:path=$DIR/bus`, and wait for its
    socket. On it, run the stand-in notification server, `integration-notifications KEY
    REPLY_DELAY_MS PRESS_AFTER_MS`: it owns `org.freedesktop.Notifications`, answers each Notify
-   `REPLY_DELAY_MS` late, and presses `KEY` (`kill`, `resume`, or `none` for no press)
+   `REPLY_DELAY_MS` late, and presses `KEY` (`quit`, `resume`, or `none` for no press)
    `PRESS_AFTER_MS` later. It never takes the name from a server that owns it, as the desktop's
    does while it runs, but it cannot tell the desktop's bus with that server down from a private
    one. Only the name's owner can press a button: `busctl emit` from another connection is
@@ -263,21 +264,23 @@ freezes until the kernel's OOM killer acts.
    window. For workers alike, three growers in three scopes: poomd must pause all three in one
    interval. Start it after poomd says it is watching, so that poomd sees it grow.
 4. Run poomd with `POOMD_ONLY_CGROUP=probe-poomd`, so that it touches nothing else, and
-   `POOMD_LOW_PERCENT=99` so that it acts at once. `POOMD_TEST_ANSWER=kill` or `resume` answers
+   `POOMD_LOW_PERCENT=99` so that it acts at once. `POOMD_TEST_ANSWER=quit` or `resume` answers
    without a notification; poomd refuses `POOMD_TEST_ANSWER` without `POOMD_ONLY_CGROUP`.
    Point `XDG_RUNTIME_DIR` at a scratch directory, and `DBUS_SESSION_BUS_ADDRESS` at the
    private bus.
-5. Check the outcome in poomd's log: paused, then killed or resumed. A resumed process is spared
-   until its size doubles (and rises by at least 1 GiB) while memory is low and falling, then is
-   paused a second time.
+5. Check the outcome in poomd's log: paused, then quit/killed or resumed. A resumed process is
+   spared until its size doubles (and rises by at least 1 GiB) while memory is low and falling,
+   then is paused a second time. For Quit's 5 s grace period, start a grower under a shell that
+   ignores SIGTERM (`trap '' TERM`) and verify poomd kills it after 5 s.
 6. For a restart, stop a process in a probe scope with `kill -STOP`, write its line to the state
    file (`paused PID START SIZE NOTIFICATION NAME`, with START field 22 of `/proc/PID/stat`),
    start poomd, and check that it adopts it. Include a stopped process outside the probe cgroup:
    poomd must leave it alone.
 7. For the question itself, leave `POOMD_TEST_ANSWER` unset and let the stand-in server press a
-   button: `kill 0 2000`, then `resume 8000 1000`, a reply slower than the 5 s call timeout.
-   With `none 0 0`, a client that does not own the name, `busctl --address=... emit
-   /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us 1 kill`, must
+   button: `quit 0 2000`, then `resume 8000 1000`, a reply slower than the 5 s call timeout.
+   Verify the server logs a follow-up Notify without actions after the press and close. With
+   `none 0 0`, a client that does not own the name, `busctl --address=... emit
+   /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us 1 quit`, must
    leave the grower paused (state `T` in `/proc/PID/stat`).
 8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.

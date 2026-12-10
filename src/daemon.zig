@@ -18,6 +18,7 @@ const policy = @import("policy.zig");
 const process = @import("linux/process.zig");
 const procfs = @import("linux/procfs.zig");
 const Process = @import("linux/process_scan.zig").Process;
+const name_length_max = @import("linux/process_scan.zig").name_length_max;
 const state_file = @import("state_file.zig");
 
 const Identity = process.Identity;
@@ -28,6 +29,8 @@ pub fn EffectsType(comptime Context: type) type {
         /// Fills the table with the running processes that qualify, and returns how many.
         processes_scan: fn (context: *Context, table: []Process) u32,
         process_state: fn (context: *Context, identity: Identity) process.State,
+        /// Current memory size of the process, or null when gone (zombie included).
+        process_size: fn (context: *Context, identity: Identity) ?u64,
         /// Whether the process qualifies whatever its state: for one restored from the state file.
         process_admitted: fn (context: *Context, identity: Identity) bool,
         process_signal: fn (context: *Context, identity: Identity, signal: process.Signal) bool,
@@ -40,6 +43,8 @@ pub fn EffectsType(comptime Context: type) type {
             replaces_id: u32,
         ) ?u64,
         question_close: fn (context: *Context, notification_id: u32) void,
+        /// Sends an outcome or resume note without waiting for a reply.
+        note_send: fn (context: *Context, note: *const question.Note) void,
         monitor_open: fn (context: *Context) void,
     };
 }
@@ -88,13 +93,43 @@ pub fn DaemonType(
         reading_last: ?Reading,
         /// Groups of same-name processes paused together; total members never exceed `pauses_max`.
         groups: BoundedArrayType(Group, limits.pauses_max),
+        /// Processes sent SIGTERM and SIGCONT, tracked to their deadline.
+        quitting: BoundedArrayType(Quitting, limits.pauses_max),
+        /// Answered Quit groups waiting for their members to end before sending one note.
+        endings: BoundedArrayType(Ending, limits.pauses_max),
+        ending_key_next: u32,
+        /// Most recent readable meminfo reading, for RAM available before an answer arrives.
+        memory_last: ?procfs.Memory,
         /// Processes the user resumed, spared until their mark; the oldest goes first.
         spared: BoundedArrayType(Process, limits.spared_max),
         episode_pause_count: u32,
-        /// Whether groups or spared changed since the state file was last written.
+        /// Whether groups, quitting or spared changed since the state file was last written.
         state_dirty: bool,
 
         const Daemon = @This();
+
+        pub const Quitting = struct {
+            process: Process,
+            size_bytes_start: u64,
+            deadline_ms: u64,
+            /// The answered group this process belongs to, or 0 when restored after a restart.
+            ending_key: u32,
+        };
+
+        pub const Ending = struct {
+            key: u32,
+            name: [name_length_max]u8,
+            name_length: u8,
+            members_left: u32,
+            outcomes: question.Outcomes,
+            available_percent_before: ?u32,
+
+            pub fn name_slice(ending: *const Ending) []const u8 {
+                assert(ending.name_length > 0);
+                assert(ending.name_length <= name_length_max);
+                return ending.name[0..ending.name_length];
+            }
+        };
 
         pub const Group = struct {
             /// Biggest grower first; never added to after the group forms.
@@ -130,7 +165,7 @@ pub fn DaemonType(
             now_ms: u64,
         };
 
-        pub const records_max = limits.pauses_max + limits.spared_max;
+        pub const records_max = 2 * limits.pauses_max + limits.spared_max;
 
         pub fn init(daemon: *Daemon, context: *Context, config: *const Config) void {
             assert(config.pauses_per_episode_max > 0);
@@ -145,6 +180,10 @@ pub fn DaemonType(
                 .window = null,
                 .reading_last = null,
                 .groups = .empty,
+                .quitting = .empty,
+                .endings = .empty,
+                .ending_key_next = 1,
+                .memory_last = null,
                 .spared = .empty,
                 .episode_pause_count = 0,
                 .state_dirty = false,
@@ -163,8 +202,11 @@ pub fn DaemonType(
 
         /// Takes back what the state file recorded before a restart. Paused records with the same
         /// non-zero notification ID and name rejoin one group; notification ID 0 forms its own.
-        pub fn restore(daemon: *Daemon, records: []const state_file.Record) void {
+        /// Quitting records follow their monotonic deadline relative to `now_ms`.
+        pub fn restore(daemon: *Daemon, records: []const state_file.Record, now_ms: u64) void {
             assert(daemon.groups.count == 0);
+            assert(daemon.quitting.count == 0);
+            assert(daemon.endings.count == 0);
             assert(daemon.spared.count == 0);
             var restored_ids: [limits.pauses_max]u32 = @splat(0);
             for (records, 0..) |*record, index| {
@@ -183,19 +225,29 @@ pub fn DaemonType(
                             &restored_ids,
                         );
                     },
-                    .spared => {},
+                    .quitting, .spared => {},
                 }
             }
             for (records) |*record| {
                 switch (record.*) {
-                    .paused => {},
+                    .quitting => |quitting| daemon.quitting_restore(.{
+                        .entry = &quitting.process,
+                        .deadline_ms = quitting.deadline_ms,
+                        .now_ms = now_ms,
+                    }),
+                    .paused, .spared => {},
+                }
+            }
+            for (records) |*record| {
+                switch (record.*) {
                     .spared => |spared| daemon.spare_restore(&spared.process),
+                    .paused, .quitting => {},
                 }
             }
             daemon.state_dirty = true; // Drops what is gone from the file.
         }
 
-        /// What the state file records: every paused member (carrying its group's ID), then spared.
+        /// What the state file records: paused members, then quitting, then spared.
         pub fn records_write(daemon: *const Daemon, records: []state_file.Record) u32 {
             assert(records.len >= records_max);
             var count: u32 = 0;
@@ -208,6 +260,14 @@ pub fn DaemonType(
                     count += 1;
                 }
             }
+            for (daemon.quitting.slice()) |*entry| {
+                assert(entry.process.size_bytes == entry.size_bytes_start);
+                records[count] = .{ .quitting = .{
+                    .process = entry.process,
+                    .deadline_ms = entry.deadline_ms,
+                } };
+                count += 1;
+            }
             for (daemon.spared.slice()) |*entry| {
                 records[count] = .{ .spared = .{ .process = entry.* } };
                 count += 1;
@@ -216,12 +276,13 @@ pub fn DaemonType(
             return count;
         }
 
-        /// One step: the events since the last step first, then memory, then the groups.
+        /// One step: events first, then memory, then groups, then quitting processes.
         pub fn tick(daemon: *Daemon, events: []const Event, now_ms: u64) void {
             assert(daemon.episode_pause_count <= daemon.config.pauses_per_episode_max);
             for (events) |*event| daemon.event_apply(event, now_ms);
             const memory = daemon.check(now_ms);
             daemon.groups_tend(memory, now_ms);
+            daemon.quitting_tend(memory, now_ms);
             assert(daemon.episode_pause_count <= daemon.config.pauses_per_episode_max);
         }
 
@@ -308,9 +369,11 @@ pub fn DaemonType(
         /// low and falling. Returns the memory reading for this check, or null if unreadable.
         fn check(daemon: *Daemon, now_ms: u64) ?procfs.Memory {
             const memory = effects.memory_read(daemon.context) orelse {
+                daemon.memory_last = null;
                 log.info("could not read /proc/meminfo", .{});
                 return null;
             };
+            daemon.memory_last = memory;
             const free_bytes = memory.free_bytes();
             const assessment = policy.memory_assess(.{
                 .memory = memory,
@@ -436,15 +499,15 @@ pub fn DaemonType(
         ) u32 {
             assert(processes.len == sizes_start.len);
             assert(growers.len > 0);
-            var paused: [limits.pauses_max]Identity = undefined;
-            const paused_existing = daemon.paused_identities_collect(&paused);
+            var excluded: [2 * limits.pauses_max]Identity = undefined;
+            const excluded_count = daemon.excluded_identities_collect(&excluded);
             var spared_policy: [limits.spared_max]policy.Spared = undefined;
             const spared_count = daemon.spared_policy_collect(&spared_policy);
             return policy.growers_find(.{
                 .processes = processes,
                 .sizes_bytes_start = sizes_start,
                 .spared = spared_policy[0..spared_count],
-                .excluded = paused[0..paused_existing],
+                .excluded = excluded[0..excluded_count],
                 .growth_bytes_min = daemon.config.growth_bytes_min,
             }, growers);
         }
@@ -510,6 +573,7 @@ pub fn DaemonType(
             const entry = &subject.process;
             assert(entry.identity.pid > 0);
             assert(daemon.pauses_count() < limits.pauses_max);
+            assert(!daemon.quitting_find_identity(entry.identity));
             if (!effects.process_signal(daemon.context, entry.identity, .stop)) return false;
             const group_index = group_slot.* orelse index: {
                 const new_index = daemon.groups.count;
@@ -548,9 +612,9 @@ pub fn DaemonType(
             return daemon.spared.count;
         }
 
-        fn paused_identities_collect(
+        fn excluded_identities_collect(
             daemon: *const Daemon,
-            buffer: *[limits.pauses_max]Identity,
+            buffer: *[2 * limits.pauses_max]Identity,
         ) u32 {
             var count: u32 = 0;
             for (daemon.groups.slice()) |*group| {
@@ -560,7 +624,12 @@ pub fn DaemonType(
                     count += 1;
                 }
             }
-            assert(count == daemon.pauses_count());
+            for (daemon.quitting.slice()) |*entry| {
+                assert(count < buffer.len);
+                buffer[count] = entry.process.identity;
+                count += 1;
+            }
+            assert(count == daemon.pauses_count() + daemon.quitting.count);
             return count;
         }
 
@@ -651,15 +720,28 @@ pub fn DaemonType(
 
         fn answer_apply(daemon: *Daemon, index: u32, answer: Answer, now_ms: u64) void {
             assert(index < daemon.groups.count);
+            assert(daemon.groups.get(index).members.count > 0);
+            switch (answer) {
+                .monitor => {
+                    effects.monitor_open(daemon.context);
+                    const group = daemon.groups.get(index);
+                    group.request = 0; // Drop any in-flight rewrite; its reply will close itself.
+                    daemon.group_ask_later(index, now_ms);
+                },
+                .@"resume" => daemon.answer_resume(index, now_ms),
+                .quit => daemon.answer_quit(index, now_ms),
+            }
+        }
+
+        fn answer_resume(daemon: *Daemon, index: u32, now_ms: u64) void {
             const group = daemon.groups.get(index);
             assert(group.members.count > 0);
-            if (answer == .monitor) {
-                effects.monitor_open(daemon.context);
-                group.request = 0; // Drop any in-flight rewrite; its reply will close itself.
-                daemon.group_ask_later(index, now_ms);
-                return;
-            }
-            const signal: process.Signal = if (answer == .kill) .kill else .@"resume";
+            const first = &group.members.buffer[0].process;
+            const name_buffer = first.name;
+            const name_length = first.name_length;
+
+            var resumed_count: u32 = 0;
+            var mark_bytes_min: u64 = std.math.maxInt(u64);
             var member_index = group.members.count;
             for (0..limits.pauses_max) |_| {
                 if (member_index == 0) break;
@@ -667,16 +749,15 @@ pub fn DaemonType(
                 const member = group.members.get(member_index);
                 const identity = member.process.identity;
                 const name = member.process.name_slice();
-                if (effects.process_signal(daemon.context, identity, signal)) {
-                    if (answer == .@"resume") {
-                        log.info("resumed {s} (PID {d}) as asked; sparing it", .{
-                            name, identity.pid,
-                        });
-                        daemon.spare(&member.process);
-                    } else {
-                        log.info("killed {s} (PID {d}) as asked", .{ name, identity.pid });
-                        assert(daemon.spared_find(identity) == null);
-                    }
+                if (effects.process_signal(daemon.context, identity, .@"resume")) {
+                    log.info("resumed {s} (PID {d}) as asked; sparing it", .{
+                        name, identity.pid,
+                    });
+                    daemon.spare(&member.process);
+                    resumed_count += 1;
+                    mark_bytes_min = @min(mark_bytes_min, policy.mark_bytes(
+                        member.process.size_bytes,
+                    ));
                     _ = group.members.ordered_remove(member_index);
                     daemon.state_dirty = true;
                 } else if (effects.process_state(daemon.context, identity) == .gone) {
@@ -690,12 +771,265 @@ pub fn DaemonType(
                 }
             }
             assert(member_index == 0);
+            daemon.group_finish_answer(index, now_ms);
+            if (resumed_count > 0) {
+                const note = question.Note{ .resumed = .{
+                    .name = name_buffer[0..name_length],
+                    .count = resumed_count,
+                    .mark_bytes_min = mark_bytes_min,
+                } };
+                effects.note_send(daemon.context, &note);
+            }
+        }
+
+        fn answer_quit(daemon: *Daemon, index: u32, now_ms: u64) void {
+            const group = daemon.groups.get(index);
+            assert(group.members.count > 0);
+            const first = &group.members.buffer[0].process;
+            const name_buffer = first.name;
+            const name_length = first.name_length;
+            const percent_before: ?u32 = if (daemon.memory_last) |reading|
+                question.available_percent(reading)
+            else
+                null;
+
+            var ending_key: u32 = 0;
+            var ending_checked = false;
+            var tracked_count: u32 = 0;
+            var member_index = group.members.count;
+            for (0..limits.pauses_max) |_| {
+                if (member_index == 0) break;
+                member_index -= 1;
+                const member = group.members.get(member_index);
+                const started = daemon.member_quit_start(
+                    &member.process,
+                    now_ms,
+                    &ending_key,
+                    &ending_checked,
+                );
+                if (started == .tracked) tracked_count += 1;
+                if (started != .retry) {
+                    _ = group.members.ordered_remove(member_index);
+                    daemon.state_dirty = true;
+                }
+            }
+            assert(member_index == 0);
+            if (tracked_count > 0) {
+                if (ending_key != 0) {
+                    daemon.endings.push(.{
+                        .key = ending_key,
+                        .name = name_buffer,
+                        .name_length = name_length,
+                        .members_left = tracked_count,
+                        .outcomes = .{ .quit = 0, .killed_late = 0, .killed_growing = 0 },
+                        .available_percent_before = percent_before,
+                    });
+                }
+            }
+            daemon.group_finish_answer(index, now_ms);
+        }
+
+        const QuitStart = enum { tracked, removed, retry };
+
+        fn member_quit_start(
+            daemon: *Daemon,
+            entry: *const Process,
+            now_ms: u64,
+            ending_key: *u32,
+            ending_checked: *bool,
+        ) QuitStart {
+            const identity = entry.identity;
+            const name = entry.name_slice();
+            assert(identity.pid > 0);
+            assert(daemon.spared_find(identity) == null);
+            if (daemon.quitting.full()) {
+                if (effects.process_signal(daemon.context, identity, .kill)) {
+                    log.info("quitting table is full; killed {s} (PID {d}) at once", .{
+                        name, identity.pid,
+                    });
+                    return .removed;
+                }
+                if (effects.process_state(daemon.context, identity) == .gone) {
+                    log.info("{s} (PID {d}) is gone", .{ name, identity.pid });
+                    return .removed;
+                }
+                log.info("could not signal {s} (PID {d}); asking again later", .{
+                    name, identity.pid,
+                });
+                return .retry;
+            }
+            // Send SIGTERM while stopped, then SIGCONT so the signal is delivered immediately.
+            if (!effects.process_signal(daemon.context, identity, .terminate)) {
+                if (effects.process_state(daemon.context, identity) == .gone) {
+                    log.info("{s} (PID {d}) is gone", .{ name, identity.pid });
+                    return .removed;
+                }
+                log.info("could not signal {s} (PID {d}); asking again later", .{
+                    name, identity.pid,
+                });
+                return .retry;
+            }
+            if (!effects.process_signal(daemon.context, identity, .@"resume")) {
+                log.info(
+                    "sent SIGTERM to {s} (PID {d}), but SIGCONT failed; waiting for deadline",
+                    .{ name, identity.pid },
+                );
+            } else {
+                log.info("asked {s} (PID {d}) to quit; waiting 5 s", .{ name, identity.pid });
+            }
+            if (!ending_checked.*) {
+                ending_checked.* = true;
+                if (daemon.endings.full()) {
+                    log.info("too many groups finishing at once; skipping note for {s}", .{name});
+                } else {
+                    ending_key.* = daemon.ending_key_allocate();
+                }
+            }
+            daemon.quitting.push(.{
+                .process = entry.*,
+                .size_bytes_start = entry.size_bytes,
+                .deadline_ms = now_ms + policy.quit_grace_ms,
+                .ending_key = ending_key.*,
+            });
+            return .tracked;
+        }
+
+        fn group_finish_answer(daemon: *Daemon, index: u32, now_ms: u64) void {
+            assert(index < daemon.groups.count);
+            const group = daemon.groups.get(index);
             if (group.members.count == 0) {
                 daemon.group_end(index);
             } else {
                 group.request = 0;
                 daemon.group_ask_later(index, now_ms);
             }
+        }
+
+        /// Checks every quitting process against its grace deadline and growth cap, sending
+        /// SIGKILL when needed and emitting one outcome note once an answered group finishes.
+        fn quitting_tend(daemon: *Daemon, memory: ?procfs.Memory, now_ms: u64) void {
+            var index = daemon.quitting.count;
+            for (0..limits.pauses_max) |_| {
+                if (index == 0) break;
+                index -= 1;
+                assert(index < daemon.quitting.count);
+                const entry = daemon.quitting.get(index);
+                const verdict = policy.quit_verdict(.{
+                    .size_bytes_start = entry.size_bytes_start,
+                    .size_bytes_now = effects.process_size(daemon.context, entry.process.identity),
+                    .now_ms = now_ms,
+                    .deadline_ms = entry.deadline_ms,
+                    .growth_bytes_min = daemon.config.growth_bytes_min,
+                });
+                switch (verdict) {
+                    .wait => {},
+                    .quit => {
+                        log.info("{s} (PID {d}) quit", .{
+                            entry.process.name_slice(), entry.process.identity.pid,
+                        });
+                        const removed = daemon.quitting.swap_remove(index);
+                        daemon.state_dirty = true;
+                        daemon.ending_record(removed.ending_key, .quit, memory);
+                    },
+                    .kill_late, .kill_growing => {
+                        daemon.quitting_kill(index, verdict, memory);
+                    },
+                }
+            }
+            assert(index == 0);
+        }
+
+        fn quitting_kill(
+            daemon: *Daemon,
+            index: u32,
+            verdict: policy.QuitVerdict,
+            memory: ?procfs.Memory,
+        ) void {
+            assert(index < daemon.quitting.count);
+            assert(verdict != .wait);
+            assert(verdict != .quit);
+            const entry = daemon.quitting.get(index);
+            const identity = entry.process.identity;
+            const name = entry.process.name_slice();
+            if (effects.process_signal(daemon.context, identity, .kill)) {
+                if (verdict == .kill_late) {
+                    log.info("{s} (PID {d}) did not quit within 5 s; killed it", .{
+                        name, identity.pid,
+                    });
+                } else {
+                    log.info("{s} (PID {d}) kept growing while quitting; killed it", .{
+                        name, identity.pid,
+                    });
+                }
+                const removed = daemon.quitting.swap_remove(index);
+                daemon.state_dirty = true;
+                daemon.ending_record(removed.ending_key, verdict, memory);
+                return;
+            }
+            if (effects.process_state(daemon.context, identity) == .gone) {
+                log.info("{s} (PID {d}) quit", .{ name, identity.pid });
+                const removed = daemon.quitting.swap_remove(index);
+                daemon.state_dirty = true;
+                daemon.ending_record(removed.ending_key, .quit, memory);
+                return;
+            }
+            log.info("could not kill {s} (PID {d}); trying again", .{ name, identity.pid });
+        }
+
+        fn ending_record(
+            daemon: *Daemon,
+            ending_key: u32,
+            verdict: policy.QuitVerdict,
+            memory: ?procfs.Memory,
+        ) void {
+            assert(verdict != .wait);
+            if (ending_key == 0) return;
+            const index = daemon.ending_find(ending_key).?;
+            const ending = daemon.endings.get(index);
+            assert(ending.members_left > 0);
+            switch (verdict) {
+                .quit => ending.outcomes.quit += 1,
+                .kill_late => ending.outcomes.killed_late += 1,
+                .kill_growing => ending.outcomes.killed_growing += 1,
+                .wait => unreachable,
+            }
+            ending.members_left -= 1;
+            if (ending.members_left > 0) return;
+
+            const finished = daemon.endings.swap_remove(index);
+            const percent_change: ?question.Change = if (finished.available_percent_before) |before|
+                if (memory) |reading| .{
+                    .before = before,
+                    .after = question.available_percent(reading),
+                } else null
+            else
+                null;
+            const note = question.Note{ .ended = .{
+                .name = finished.name_slice(),
+                .outcomes = finished.outcomes,
+                .available_percent = percent_change,
+            } };
+            effects.note_send(daemon.context, &note);
+        }
+
+        fn ending_key_allocate(daemon: *Daemon) u32 {
+            assert(!daemon.endings.full());
+            for (0..limits.pauses_max + 1) |_| {
+                const candidate = daemon.ending_key_next;
+                daemon.ending_key_next +%= 1;
+                if (daemon.ending_key_next == 0) daemon.ending_key_next = 1;
+                assert(candidate > 0);
+                if (daemon.ending_find(candidate) == null) return candidate;
+            }
+            unreachable;
+        }
+
+        fn ending_find(daemon: *const Daemon, key: u32) ?u32 {
+            assert(key > 0);
+            for (daemon.endings.slice(), 0..) |*ending, index| {
+                if (ending.key == key) return @intCast(index);
+            }
+            return null;
         }
 
         /// Takes the question off the screen, to ask it again after the repeat interval.
@@ -806,11 +1140,59 @@ pub fn DaemonType(
             }
         }
 
+        const QuittingRestore = struct {
+            entry: *const Process,
+            deadline_ms: u64,
+            now_ms: u64,
+        };
+
+        fn quitting_restore(daemon: *Daemon, options: QuittingRestore) void {
+            const entry = options.entry;
+            assert(entry.identity.pid > 0);
+            assert(entry.name_length > 0);
+            if (!effects.process_admitted(daemon.context, entry.identity)) return;
+            if (daemon.member_find_identity(entry.identity)) return; // Paused wins.
+            if (daemon.quitting_find_identity(entry.identity)) return; // Listed twice.
+            if (effects.process_state(daemon.context, entry.identity) == .gone) return;
+
+            const name = entry.name_slice();
+            if (options.deadline_ms > options.now_ms) {
+                if (daemon.quitting.full()) {
+                    _ = effects.process_signal(daemon.context, entry.identity, .kill);
+                    log.info("quitting table is full on restore; killed {s} (PID {d})", .{
+                        name, entry.identity.pid,
+                    });
+                    return;
+                }
+                daemon.quitting.push(.{
+                    .process = entry.*,
+                    .size_bytes_start = entry.size_bytes,
+                    .deadline_ms = options.deadline_ms,
+                    .ending_key = 0, // Group from the previous run is gone; end without a note.
+                });
+                log.info("still quitting from before: {s} (PID {d})", .{
+                    name, entry.identity.pid,
+                });
+                return;
+            }
+            if (options.now_ms - options.deadline_ms <= policy.quit_restore_window_ms) {
+                _ = effects.process_signal(daemon.context, entry.identity, .kill);
+                log.info("{s} (PID {d}) did not quit before restart; killed it", .{
+                    name, entry.identity.pid,
+                });
+                return;
+            }
+            log.info("dropping stale quit record for {s} (PID {d})", .{
+                name, entry.identity.pid,
+            });
+        }
+
         fn spare_restore(daemon: *Daemon, entry: *const Process) void {
             assert(entry.identity.pid > 0);
             assert(entry.name_length > 0);
             if (!effects.process_admitted(daemon.context, entry.identity)) return;
             if (daemon.member_find_identity(entry.identity)) return; // Paused, which wins.
+            if (daemon.quitting_find_identity(entry.identity)) return; // Quitting wins.
             if (effects.process_state(daemon.context, entry.identity) == .gone) return;
             daemon.spare(entry);
             assert(!daemon.member_find_identity(entry.identity));
@@ -871,6 +1253,14 @@ pub fn DaemonType(
             }
             return false;
         }
+
+        fn quitting_find_identity(daemon: *const Daemon, identity: Identity) bool {
+            assert(identity.pid > 0);
+            for (daemon.quitting.slice()) |*entry| {
+                if (entry.process.identity.eql(identity)) return true;
+            }
+            return false;
+        }
     };
 }
 
@@ -879,7 +1269,7 @@ fn notification_id_seen(records: []const state_file.Record, notification_id: u32
     for (records) |*record| {
         switch (record.*) {
             .paused => |paused| if (paused.notification_id == notification_id) return true,
-            .spared => {},
+            .quitting, .spared => {},
         }
     }
     return false;

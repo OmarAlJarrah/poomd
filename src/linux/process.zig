@@ -30,14 +30,16 @@ pub const State = enum {
 
 pub const Signal = enum {
     stop,
-    kill,
+    terminate,
     @"resume",
+    kill,
 
     fn number(signal: Signal) linux.SIG {
         return switch (signal) {
             .stop => .STOP,
-            .kill => .KILL,
+            .terminate => .TERM,
             .@"resume" => .CONT,
+            .kill => .KILL,
         };
     }
 };
@@ -73,6 +75,19 @@ pub fn state_from_letter(letter: u8) State {
         'T', 't' => .stopped,
         else => .running, // Running, sleeping, waiting for I/O, or idle.
     };
+}
+
+/// Current memory size of `identity`, or null when gone (zombie included) or PID was reused.
+pub fn size_of(identity: Identity) ?u64 {
+    assert(identity.pid > 0);
+    const dir_fd = procfs.dir_open(identity.pid) orelse return null;
+    defer _ = linux.close(dir_fd);
+
+    const stat = procfs.stat_read_at(dir_fd) orelse return null;
+    if (stat.start_ticks != identity.start_ticks) return null;
+    if (state_from_letter(stat.state) == .gone) return null;
+    const status = procfs.status_read_at(dir_fd) orelse return null;
+    return status.size_bytes();
 }
 
 /// Sends `signal` only if the PID still names the process: the pidfd holds that PID's process
@@ -126,4 +141,6 @@ test "state_of: this test's own process runs, and a made-up start time is gone" 
     try std.testing.expectEqual(.running, state_of(identity));
     const reused = Identity{ .pid = pid, .start_ticks = stat.start_ticks + 1 };
     try std.testing.expectEqual(.gone, state_of(reused));
+    try std.testing.expect(size_of(identity) != null);
+    try std.testing.expectEqual(null, size_of(reused));
 }
