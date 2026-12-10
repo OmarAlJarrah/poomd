@@ -1,8 +1,9 @@
 //! The state file: what is paused and what was spared, one record a line, so that a restart
 //! neither orphans a paused process nor pauses a spared one again.
 //!
-//! "paused PID START SIZE NOTIFICATION NAME" records a paused process, and "spared PID START" a
-//! process the user resumed. The name comes last because it may hold spaces.
+//! "paused PID START SIZE NOTIFICATION NAME" records a paused process, and "spared PID START
+//! SIZE NAME" a process the user resumed, with its size at the resume. The name comes last
+//! because it may hold spaces.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -17,7 +18,8 @@ const name_length_max = process_scan.name_length_max;
 
 pub const Record = union(enum) {
     paused: struct { process: Process, notification_id: u32 },
-    spared: Identity,
+    /// Its size is the size at the resume, which sets the doubling mark.
+    spared: struct { process: Process },
 };
 
 /// The most records a file holds.
@@ -26,7 +28,7 @@ pub const records_max = 128;
 /// The longest line of each kind: the keyword, the numbers at their widest, the spaces between,
 /// the name, and the newline.
 const paused_line_length_max = "paused".len + 10 + 20 + 20 + 10 + name_length_max + 6;
-const spared_line_length_max = "spared".len + 10 + 20 + 3;
+const spared_line_length_max = "spared".len + 10 + 20 + 20 + name_length_max + 5;
 const line_length_max: u32 = @max(paused_line_length_max, spared_line_length_max);
 const text_length_max = records_max * line_length_max;
 
@@ -108,10 +110,16 @@ pub fn line_encode(record: *const Record, buffer: []u8) []const u8 {
                 process.name_slice(),
             }) catch unreachable;
         },
-        .spared => |identity| line: {
-            assert(identity.pid > 0);
-            break :line std.fmt.bufPrint(buffer, "spared {d} {d}\n", .{
-                identity.pid, identity.start_ticks,
+        .spared => |spared| line: {
+            const process = &spared.process;
+            assert(process.identity.pid > 0);
+            assert(process.name_length > 0);
+            assert(std.mem.indexOfScalar(u8, process.name_slice(), '\n') == null);
+            break :line std.fmt.bufPrint(buffer, "spared {d} {d} {d} {s}\n", .{
+                process.identity.pid,
+                process.identity.start_ticks,
+                process.size_bytes,
+                process.name_slice(),
             }) catch unreachable;
         },
     };
@@ -131,14 +139,20 @@ pub fn line_decode(line: []const u8) ?Record {
         .start_ticks = number_parse(u64, fields.next()) orelse return null,
     };
     if (std.mem.eql(u8, keyword, "spared")) {
-        if (fields.next() != null) return null;
-        return .{ .spared = identity };
+        const size_bytes = number_parse(u64, fields.next()) orelse return null;
+        const process = process_decode(identity, size_bytes, fields.rest()) orelse return null;
+        return .{ .spared = .{ .process = process } };
     }
     if (!std.mem.eql(u8, keyword, "paused")) return null;
 
     const size_bytes = number_parse(u64, fields.next()) orelse return null;
     const notification_id = number_parse(u32, fields.next()) orelse return null;
-    const name = fields.rest();
+    const process = process_decode(identity, size_bytes, fields.rest()) orelse return null;
+    return .{ .paused = .{ .process = process, .notification_id = notification_id } };
+}
+
+fn process_decode(identity: Identity, size_bytes: u64, name: []const u8) ?Process {
+    assert(identity.pid > 0);
     if (name.len == 0) return null;
     if (name.len > name_length_max) return null;
     var process = Process{
@@ -149,9 +163,8 @@ pub fn line_decode(line: []const u8) ?Record {
     };
     process.name_length = process_scan.name_sanitize(name, &process.name);
     assert(process.name_length == name.len);
-    assert(process.identity.pid > 0);
     assert(process.name_length > 0);
-    return .{ .paused = .{ .process = process, .notification_id = notification_id } };
+    return process;
 }
 
 fn number_parse(comptime Number: type, field: ?[]const u8) ?Number {
@@ -229,7 +242,7 @@ fn process_test(name: []const u8) Process {
 test "line_encode and line_decode: what is written reads back the same" {
     const records = [_]Record{
         .{ .paused = .{ .process = process_test("Isolated Web Co"), .notification_id = 17 } },
-        .{ .spared = .{ .pid = 7, .start_ticks = 8 } },
+        .{ .spared = .{ .process = process_test("Isolated Web Co") } },
     };
     var buffer: [paused_line_length_max]u8 = undefined;
     for (&records) |*record| {
@@ -244,7 +257,12 @@ test "line_encode and line_decode: what is written reads back the same" {
                 try testing.expectEqual(17, decoded.paused.notification_id);
                 try testing.expectEqualStrings("Isolated Web Co", process.name_slice());
             },
-            .spared => |identity| try testing.expectEqual(identity, decoded.spared),
+            .spared => |spared| {
+                const process = decoded.spared.process;
+                try testing.expectEqual(spared.process.identity, process.identity);
+                try testing.expectEqual(spared.process.size_bytes, process.size_bytes);
+                try testing.expectEqualStrings("Isolated Web Co", process.name_slice());
+            },
         }
     }
 }
@@ -254,9 +272,11 @@ test "line_decode: a name that is not valid, printable UTF-8 is made safe" {
     try testing.expectEqualStrings("a?b", decoded.paused.process.name_slice());
     const control = line_decode("paused 1 2 3 4 a\xc2\x9b\xe2\x80\xae").?;
     try testing.expectEqualStrings("a?????", control.paused.process.name_slice());
+    const spared_dirty = line_decode("spared 1 2 3 a\xffb").?;
+    try testing.expectEqualStrings("a?b", spared_dirty.spared.process.name_slice());
 }
 
-test "line_decode: malformed lines are refused" {
+test "line_decode: malformed lines and legacy spared lines are refused" {
     const malformed = [_][]const u8{
         "",
         "paused",
@@ -269,7 +289,9 @@ test "line_decode: malformed lines are refused" {
         "paused 1 2 3 99999999999 name",
         "paused 1  3 4 name",
         "spared 1",
+        "spared 1 2", // Legacy format without size and name is rejected.
         "spared 1 2 3",
+        "spared 1 2 3 sixteen_letters_",
         "resumed 1 2",
     };
     for (malformed) |line| try testing.expectEqual(null, line_decode(line));
@@ -300,7 +322,7 @@ test "line_encode: the longest lines fit, at the widest numbers" {
         .process = process,
         .notification_id = std.math.maxInt(u32),
     } };
-    const spared = Record{ .spared = process.identity };
+    const spared = Record{ .spared = .{ .process = process } };
     var buffer: [paused_line_length_max]u8 = undefined;
     try testing.expect(line_encode(&paused, &buffer).len <= paused_line_length_max);
     try testing.expect(line_encode(&spared, &buffer).len <= spared_line_length_max);
