@@ -5,7 +5,8 @@
 //! It runs from the repository's root, where build.zig points it, and reads the files there.
 //! It also checks that main.zig's test block imports every file, since Zig compiles the tests
 //! of the files it reaches, and a file left out would lose its tests without a word. Its second
-//! test holds each rule to the line that breaks it on purpose in testdata/tidy-planted.zig.
+//! test holds each rule to a violation planted on purpose, in testdata/tidy-planted.zig or, for
+//! the two that file does not hold, in the test itself.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -235,15 +236,16 @@ test "tidy: TigerStyle's mechanical rules hold" {
 }
 
 test "tidy: each rule draws the finding planted for it, and no other" {
-    // A rule that stopped recognizing anything would leave the tree clean, and pass. So the plant
-    // file breaks each rule on purpose, on a line that names the finding it must draw, and tidy
-    // must find exactly those.
+    // A rule that stopped recognizing anything would leave the tree clean, and pass. So each rule
+    // is broken on purpose, most on a line of the plant file that names the finding it must draw,
+    // and tidy must find exactly those.
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     const limit = std.Io.Limit.limited(file_bytes_max);
     const plants = try std.Io.Dir.cwd().readFileAlloc(io, plant_path, gpa, limit);
     defer gpa.free(plants);
-    // Git keeps the plant file valid UTF-8, so the line that is not is added here.
+    // The plant file stays valid UTF-8, as every file of the repository does, so the line that
+    // is not is added here.
     const text = try std.mem.concat(gpa, u8, &.{ plants, "// \xff draws: file_utf8\n" });
     defer gpa.free(text);
 

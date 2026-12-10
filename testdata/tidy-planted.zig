@@ -1,9 +1,11 @@
-//! Plants for tidy (src/tidy.zig): each rule broken once, on purpose, on a line that ends by
+//! Plants for tidy (src/tidy.zig): its rules broken on purpose, each on a line that ends by
 //! naming the finding it must draw, so that a rule that stopped recognizing anything fails its
 //! test instead of passing a clean tree. A plant for a limit breaks it by one, so that a limit
 //! moved by one fails the test too. The hyphen in this file's name is the plant for snake_case
 //! file names, and the long function, which holds one assertion where two are due, the one for
-//! assertion density. Only that test reads this file; nothing compiles it.
+//! assertion density. The test adds the two plants this file does not hold: a line that is not
+//! UTF-8, and a main.zig that imports nothing. Only that test reads this file, and nothing
+//! compiles it.
 
 // This comment ends in column one hundred and one, one past the limit on a line. draws: line_columns
 // Planted on purpose: a TODO marker. draws: debt
