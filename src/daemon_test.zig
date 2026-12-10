@@ -24,9 +24,11 @@ const gib = 1024 * mib;
 const available_near_bytes = 6 * gib;
 const available_low_bytes = 4 * gib;
 
+const pauses_max = 4;
+
 const Daemon = DaemonType(Simulation, Simulation.effects, .{
     .processes_max = 8,
-    .pauses_max = 4,
+    .pauses_max = pauses_max,
     .spared_max = 4,
 });
 
@@ -44,8 +46,8 @@ const Simulation = struct {
     stops_delayed: bool,
     /// Whether every signal fails, though the processes are there.
     signals_fail: bool,
-    /// When nonzero, SIGSTOP to this PID fails while other processes still succeed.
-    stop_fail_pid: i32,
+    /// When nonzero, signals to this PID fail while other processes still succeed.
+    signal_fail_pid: i32,
     /// When nonzero, reading this PID's state while running flips it to stopped afterwards.
     stop_after_running_pid: i32,
     request_last: u64,
@@ -62,7 +64,7 @@ const Simulation = struct {
 
     const Signaled = struct { pid: i32, signal: process.Signal };
     const QuestionSent = struct {
-        subjects: BoundedArrayType(question.Subject, 4),
+        subjects: BoundedArrayType(question.Subject, pauses_max),
         memory: ?procfs.Memory,
         replaces_id: u32,
     };
@@ -84,7 +86,7 @@ const Simulation = struct {
         .processes = .empty,
         .stops_delayed = false,
         .signals_fail = false,
-        .stop_fail_pid = 0,
+        .signal_fail_pid = 0,
         .stop_after_running_pid = 0,
         .request_last = 0,
         .closes = .empty,
@@ -213,7 +215,7 @@ const Simulation = struct {
         const simulated = simulation.find(identity) orelse return false;
         if (simulated.state == .gone) return false;
         if (simulation.signals_fail) return false;
-        if (signal == .stop and identity.pid == simulation.stop_fail_pid) return false;
+        if (identity.pid == simulation.signal_fail_pid) return false;
         simulation.signals.push(.{ .pid = identity.pid, .signal = signal });
         switch (signal) {
             .stop => if (simulation.stops_delayed) {
@@ -238,7 +240,7 @@ const Simulation = struct {
         const text = question.text_write(subjects, memory, &buffers);
         assert(text.summary.len > 0);
         assert(text.body.len > 0);
-        var recorded = BoundedArrayType(question.Subject, 4).empty;
+        var recorded = BoundedArrayType(question.Subject, pauses_max).empty;
         for (subjects) |subject| recorded.push(subject);
         simulation.questions.push(.{
             .subjects = recorded,
@@ -910,7 +912,7 @@ test "partial and total SIGSTOP failure form a group from what stopped, or none"
     var simulation = Simulation.empty;
     simulation.process_add_named(100, 1 * gib, "node");
     simulation.process_add_named(101, 1 * gib, "node");
-    simulation.stop_fail_pid = 100;
+    simulation.signal_fail_pid = 100;
     var daemon: Daemon = undefined;
     daemon.init(&simulation, &config_test);
 
@@ -1020,13 +1022,14 @@ test "automatic answer applies to every member of a group" {
 
 test "restore groups same-name records sharing a non-zero ID and keeps ID 0 separate" {
     // Two node records with ID 7 form one group (closing 7 once); a python record with ID 7 and
-    // a node record with ID 0 each form a group of their own.
+    // two node records with ID 0 each form a group of their own, stopping at pauses_max.
     var simulation = Simulation.empty;
     simulation.process_add_named(100, 1 * gib, "node");
     simulation.process_add_named(101, 1 * gib, "node");
     simulation.process_add_named(102, 1 * gib, "python3");
     simulation.process_add_named(103, 1 * gib, "node");
-    for ([_]i32{ 100, 101, 102, 103 }) |pid| simulation.get(pid).state = .stopped;
+    simulation.process_add_named(104, 1 * gib, "node");
+    for ([_]i32{ 100, 101, 102, 103, 104 }) |pid| simulation.get(pid).state = .stopped;
     var daemon: Daemon = undefined;
     daemon.init(&simulation, &config_test);
 
@@ -1035,13 +1038,134 @@ test "restore groups same-name records sharing a non-zero ID and keeps ID 0 sepa
         .{ .paused = .{ .process = simulation.get(101).process, .notification_id = 7 } },
         .{ .paused = .{ .process = simulation.get(102).process, .notification_id = 7 } },
         .{ .paused = .{ .process = simulation.get(103).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(104).process, .notification_id = 0 } },
     };
     daemon.restore(&records);
     try testing.expectEqual(1, simulation.closes.count); // ID 7 closed once.
     try testing.expect(simulation.closed(7));
     try testing.expectEqual(3, daemon.groups.count);
-    try testing.expectEqual(4, daemon.pauses_count());
+    try testing.expectEqual(pauses_max, daemon.pauses_count());
     try testing.expectEqual(2, daemon.groups.get(0).members.count);
     try testing.expectEqual(1, daemon.groups.get(1).members.count);
     try testing.expectEqual(1, daemon.groups.get(2).members.count);
+
+    // Two same-name records with ID 0 do not merge into one group.
+    var simulation_zero = Simulation.empty;
+    simulation_zero.process_add_named(100, 1 * gib, "node");
+    simulation_zero.process_add_named(101, 1 * gib, "node");
+    simulation_zero.get(100).state = .stopped;
+    simulation_zero.get(101).state = .stopped;
+    var daemon_zero: Daemon = undefined;
+    daemon_zero.init(&simulation_zero, &config_test);
+    daemon_zero.restore(&.{
+        .{ .paused = .{ .process = simulation_zero.get(100).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation_zero.get(101).process, .notification_id = 0 } },
+    });
+    try testing.expectEqual(2, daemon_zero.groups.count);
+    try testing.expectEqual(1, daemon_zero.groups.get(0).members.count);
+    try testing.expectEqual(1, daemon_zero.groups.get(1).members.count);
+}
+
+test "member exit and close during an in-flight rewrite still trigger a fresh rewrite" {
+    // Members [100, 101, 102] are shown under ID 7. 102 exits -> rewrite request 2 ([100, 101]).
+    // Before reply 2 arrives, 101 exits too and the server sends NotificationClosed(7). Once
+    // reply 2 installs ID 9, the stale flag must still hold and trigger rewrite request 3 ([100]).
+    var simulation = Simulation.empty;
+    for ([_]i32{ 100, 101, 102 }) |pid| simulation.process_add_named(pid, 1 * gib, "node");
+    var config = config_test;
+    config.pauses_per_episode_max = pauses_max;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.grow(101, 800 * mib);
+    simulation.grow(102, 600 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    simulation.get(102).state = .gone;
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(2, simulation.questions.count);
+    try testing.expectEqual(2, simulation.questions.get(1).subjects.count);
+
+    simulation.get(101).state = .gone;
+    daemon.tick(&.{}, 1600);
+    tick_with(&daemon, .{ .closed = .{ .notification_id = 7 } }, 1700);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 9 } }, 1800);
+    try testing.expectEqual(3, simulation.questions.count);
+    const final_rewrite = simulation.questions.get(2);
+    try testing.expectEqual(9, final_rewrite.replaces_id);
+    try testing.expectEqual(1, final_rewrite.subjects.count);
+    try testing.expectEqual(100, final_rewrite.subjects.get(0).process.identity.pid);
+}
+
+test "a full pause table partway through a multi-group check keeps the biggest growers first" {
+    // Two processes already paused (2 of 4 slots taken). Three new growers appear across two
+    // names: node (+1.0 GiB), cc1plus (+0.9 GiB), node (+0.8 GiB). Only two slots remain, so
+    // node (+1.0) and cc1plus (+0.9) must be paused, not the smaller node (+0.8).
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11 }) |pid| {
+        simulation.process_add_named(pid, 1 * gib, "old");
+        simulation.get(pid).state = .stopped;
+    }
+    simulation.process_add_named(100, 1 * gib, "node");
+    simulation.process_add_named(101, 1 * gib, "cc1plus");
+    simulation.process_add_named(102, 1 * gib, "node");
+    var config = config_test;
+    config.pauses_per_episode_max = pauses_max;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+    daemon.restore(&.{
+        .{ .paused = .{ .process = simulation.get(10).process, .notification_id = 0 } },
+        .{ .paused = .{ .process = simulation.get(11).process, .notification_id = 0 } },
+    });
+    try testing.expectEqual(2, daemon.pauses_count());
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.grow(101, 900 * mib);
+    simulation.grow(102, 800 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(pauses_max, daemon.pauses_count());
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(1, simulation.signaled_count(101, .stop));
+    try testing.expectEqual(0, simulation.signaled_count(102, .stop));
+}
+
+test "partial signal failure on a group keeps only the unsignaled member paused and re-asks" {
+    // Two node workers are paused under ID 7; resuming succeeds for 101 (sparing it) and fails
+    // for 100. 100 stays paused in the group, ID 7 closes, and 100 is asked about again later.
+    var simulation = Simulation.empty;
+    simulation.process_add_named(100, 1 * gib, "node");
+    simulation.process_add_named(101, 1 * gib, "node");
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.grow(101, 900 * mib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
+
+    simulation.signal_fail_pid = 100;
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+    try testing.expectEqual(1, simulation.signaled_count(101, .@"resume"));
+    try testing.expectEqual(0, simulation.signaled_count(100, .@"resume"));
+    try testing.expectEqual(1, daemon.spared.count);
+    try testing.expectEqual(1, daemon.pauses_count());
+    try testing.expectEqual(100, daemon.groups.get(0).members.get(0).process.identity.pid);
+    try testing.expect(simulation.closed(7));
+
+    simulation.signal_fail_pid = 0;
+    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    try testing.expectEqual(2, simulation.questions.count);
+    try testing.expectEqual(1, simulation.questions.get(1).subjects.count);
+    try testing.expectEqual(100, simulation.questions.get(1).subjects.get(0).process.identity.pid);
 }

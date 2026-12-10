@@ -114,13 +114,9 @@ pub fn DaemonType(
             }
         };
 
-        const GroupPause = struct {
-            processes: []const Process,
-            sizes_start: []const u64,
-            growers: []const u32,
-            group_of_grower: []const u32,
-            group_id: u32,
-            within_ms: u64,
+        const Reply = struct {
+            request: u64,
+            notification_id: ?u32,
             now_ms: u64,
         };
 
@@ -166,10 +162,10 @@ pub fn DaemonType(
                     .paused => |paused| {
                         // Close each previous notification ID once, even if several records share
                         // it.
-                        if (paused.notification_id != 0 and
-                            !notification_id_seen(records[0..index], paused.notification_id))
-                        {
-                            effects.question_close(daemon.context, paused.notification_id);
+                        if (paused.notification_id != 0) {
+                            if (!notification_id_seen(records[0..index], paused.notification_id)) {
+                                effects.question_close(daemon.context, paused.notification_id);
+                            }
                         }
                         daemon.pause_restore(
                             &paused.process,
@@ -222,7 +218,11 @@ pub fn DaemonType(
         fn event_apply(daemon: *Daemon, event: *const Event, now_ms: u64) void {
             switch (event.*) {
                 .notify_reply => |reply| {
-                    daemon.reply_apply(reply.request, reply.notification_id, now_ms);
+                    daemon.reply_apply(.{
+                        .request = reply.request,
+                        .notification_id = reply.notification_id,
+                        .now_ms = now_ms,
+                    });
                 },
                 .action => |action| {
                     const index = daemon.group_find_notification(action.notification_id) orelse
@@ -231,12 +231,13 @@ pub fn DaemonType(
                 },
                 .closed => |closed| {
                     // An action closes its notification too, and its event came first. Keep any
-                    // in-flight rewrite request so its reply still becomes the active question.
+                    // in-flight rewrite request and its stale flag so its reply still reflects
+                    // any member that ended while it was on its way.
                     const index = daemon.group_find_notification(closed.notification_id) orelse
                         return;
                     const group = daemon.groups.get(index);
                     group.notification_id = 0;
-                    group.text_stale = false;
+                    if (group.request == 0) group.text_stale = false;
                     group.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
@@ -247,23 +248,18 @@ pub fn DaemonType(
             }
         }
 
-        fn reply_apply(
-            daemon: *Daemon,
-            request: u64,
-            notification_id: ?u32,
-            now_ms: u64,
-        ) void {
-            assert(request > 0);
-            const index = daemon.group_find_request(request) orelse {
+        fn reply_apply(daemon: *Daemon, reply: Reply) void {
+            assert(reply.request > 0);
+            const index = daemon.group_find_request(reply.request) orelse {
                 // Answered, or emptied, while the question or rewrite was on its way.
-                const id = notification_id orelse return;
+                const id = reply.notification_id orelse return;
                 effects.question_close(daemon.context, id);
                 return;
             };
             const group = daemon.groups.get(index);
-            assert(group.request == request);
+            assert(group.request == reply.request);
             group.request = 0;
-            if (notification_id) |id| {
+            if (reply.notification_id) |id| {
                 assert(id > 0);
                 group.notification_id = id;
                 daemon.state_dirty = true;
@@ -274,7 +270,7 @@ pub fn DaemonType(
                 log.info("the notification server refused the question about {s}", .{
                     group.name_slice(),
                 });
-                daemon.group_ask_later(index, now_ms);
+                daemon.group_ask_later(index, reply.now_ms);
             }
         }
 
@@ -412,20 +408,31 @@ pub fn DaemonType(
                 growers[0..growers_count],
                 group_of_grower[0..growers_count],
             );
+            assert(group_count <= growers_count);
 
+            // Walk growers biggest-first so a full pause table still stops the biggest growers
+            // across different names, routing each stopped process into its name's group.
+            var group_indices: [limits.pauses_max]?u32 = @splat(null);
             var paused_count: u32 = 0;
-            for (0..group_count) |group_id| {
-                const outcome = daemon.group_pause(.{
-                    .processes = current,
-                    .sizes_start = sizes_start,
-                    .growers = growers[0..growers_count],
-                    .group_of_grower = group_of_grower[0..growers_count],
-                    .group_id = @intCast(group_id),
-                    .within_ms = within_ms,
-                    .now_ms = now_ms,
-                });
-                paused_count += outcome.paused;
-                if (outcome.table_full) break;
+            for (growers[0..growers_count], group_of_grower[0..growers_count]) |grower, group_id| {
+                const entry = &current[grower];
+                if (daemon.pauses_count() == limits.pauses_max) {
+                    log.info("not pausing {s} (PID {d}): {d} processes are paused already", .{
+                        entry.name_slice(), entry.identity.pid, limits.pauses_max,
+                    });
+                    break;
+                }
+                assert(entry.size_bytes >= sizes_start[grower]);
+                const growth_bytes = entry.size_bytes - sizes_start[grower];
+                assert(growth_bytes >= daemon.config.growth_bytes_min);
+                const subject = question.Subject{
+                    .process = entry.*,
+                    .growth = .{ .bytes = growth_bytes, .within_ms = within_ms },
+                    .stopped_seen = false,
+                };
+                if (daemon.group_member_pause(&subject, &group_indices[group_id], now_ms)) {
+                    paused_count += 1;
+                }
             }
             assert(paused_count <= episode_left);
             daemon.episode_pause_count += paused_count;
@@ -437,50 +444,36 @@ pub fn DaemonType(
             return paused_count;
         }
 
-        fn group_pause(
+        fn group_member_pause(
             daemon: *Daemon,
-            options: GroupPause,
-        ) struct { paused: u32, table_full: bool } {
-            assert(options.growers.len == options.group_of_grower.len);
-            var group = Group{
-                .members = .empty,
-                .notification_id = 0,
-                .request = 0,
-                .ask_due_ms = options.now_ms,
-                .text_stale = false,
+            subject: *const question.Subject,
+            group_slot: *?u32,
+            now_ms: u64,
+        ) bool {
+            const entry = &subject.process;
+            assert(entry.identity.pid > 0);
+            assert(daemon.pauses_count() < limits.pauses_max);
+            if (!effects.process_signal(daemon.context, entry.identity, .stop)) return false;
+            const group_index = group_slot.* orelse index: {
+                const new_index = daemon.groups.count;
+                daemon.groups.push(.{
+                    .members = .empty,
+                    .notification_id = 0,
+                    .request = 0,
+                    .ask_due_ms = now_ms,
+                    .text_stale = false,
+                });
+                group_slot.* = new_index;
+                break :index new_index;
             };
-            var table_full = false;
-            const existing = daemon.pauses_count();
-            for (options.growers, options.group_of_grower) |grower, member_group| {
-                if (member_group != options.group_id) continue;
-                const entry = &options.processes[grower];
-                if (existing + group.members.count == limits.pauses_max) {
-                    log.info("not pausing {s} (PID {d}): {d} processes are paused already", .{
-                        entry.name_slice(), entry.identity.pid, limits.pauses_max,
-                    });
-                    table_full = true;
-                    break;
-                }
-                if (!effects.process_signal(daemon.context, entry.identity, .stop)) continue;
-                assert(entry.size_bytes >= options.sizes_start[grower]);
-                const growth_bytes = entry.size_bytes - options.sizes_start[grower];
-                assert(growth_bytes >= daemon.config.growth_bytes_min);
-                group.members.push(.{
-                    .process = entry.*,
-                    .growth = .{ .bytes = growth_bytes, .within_ms = options.within_ms },
-                    .stopped_seen = false,
-                });
-                var size_buffer: [question.size_length_max]u8 = undefined;
-                const size = question.size_format(entry.size_bytes, &size_buffer);
-                log.info("paused {s} (PID {d}, {s}), growing as memory ran low", .{
-                    entry.name_slice(), entry.identity.pid, size,
-                });
-            }
-            if (group.members.count > 0) {
-                daemon.groups.push(group);
-                daemon.state_dirty = true;
-            }
-            return .{ .paused = group.members.count, .table_full = table_full };
+            daemon.groups.get(group_index).members.push(subject.*);
+            daemon.state_dirty = true;
+            var size_buffer: [question.size_length_max]u8 = undefined;
+            const size = question.size_format(entry.size_bytes, &size_buffer);
+            log.info("paused {s} (PID {d}, {s}), growing as memory ran low", .{
+                entry.name_slice(), entry.identity.pid, size,
+            });
+            return true;
         }
 
         fn paused_identities_collect(
@@ -514,8 +507,10 @@ pub fn DaemonType(
                     daemon.group_end(index);
                     continue;
                 }
-                if (members_changed and (group.notification_id != 0 or group.request != 0)) {
-                    group.text_stale = true;
+                if (members_changed) {
+                    if (group.notification_id != 0 or group.request != 0) {
+                        group.text_stale = true;
+                    }
                 }
                 if (group.request != 0) continue;
                 if (daemon.config.answer_automatic) |answer| {
@@ -679,6 +674,7 @@ pub fn DaemonType(
             restored_ids: *[limits.pauses_max]u32,
         ) void {
             assert(subject.identity.pid > 0);
+            assert(subject.name_length > 0);
             if (!effects.process_admitted(daemon.context, subject.identity)) return;
             if (daemon.member_find_identity(subject.identity)) return; // Listed twice.
             if (policy.identities_contain(daemon.spared.slice(), subject.identity)) return;
