@@ -111,6 +111,8 @@ applies sets the priority:
    wrong process, cannot be answered, crashes or will not start. **P1**.
 5. **Its job done worse**: it acts later or more often than it should, costs more than the cost
    sketch says, or its notification or log misleads. **P2**.
+6. **Anything else**: a new capability, or a question, that none of the rules above covers. **P4**,
+   unless it says which higher-tier work it unblocks.
 
 The Priority line names the rule and the probe behind it:
 `Priority: P1, its job undone. <command> → <result> (poomd @<sha>).` A tier above P4 with no probe
