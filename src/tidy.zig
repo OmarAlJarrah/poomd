@@ -39,14 +39,14 @@ const allocation_markers = [_][]const u8{
 
 const assertion_marker = "assert" ++ "(";
 
-/// The file that breaks each `Rule` on purpose.
+/// The file that breaks tidy's rules on purpose, but for the two plants the test adds itself.
 const plant_path = "testdata/tidy-planted.zig";
 /// Ends each planted line, before the name of the finding that the line must draw.
 const plant_marker = "draws: ";
 const findings_max = 16;
 
-/// The rules tidy checks. `testdata/tidy-planted.zig` breaks each on purpose, so that a rule
-/// that stopped recognizing anything fails its test instead of passing a clean tree.
+/// The rules tidy checks. Each has a plant, a violation its second test must find, so that a
+/// rule that stopped recognizing anything fails that test instead of passing a clean tree.
 const Rule = enum {
     file_name,
     file_utf8,
