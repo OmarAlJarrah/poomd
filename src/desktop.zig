@@ -71,6 +71,7 @@ const cgroup_length_max = cgroup_length_max: {
     for (policy.slices_admitted) |slice| slice_length_max = @max(slice_length_max, slice.len);
     break :cgroup_length_max cgroup_format.len - "{d}{d}{s}".len + 2 * 10 + slice_length_max;
 };
+const names_protected_max = policy.names_protected.len + config.names_protected_user_max;
 
 comptime {
     assert(actions.len <= notifications.actions_max);
@@ -84,6 +85,7 @@ pub const Desktop = struct {
     events: BoundedArrayType(Event, wait_wakes_max * notifications.wait_messages_max),
     cgroups: [policy.slices_admitted.len][]const u8,
     cgroup_buffers: [policy.slices_admitted.len][cgroup_length_max]u8,
+    names_protected: [names_protected_max][]const u8,
     question_buffers: question.Buffers,
 
     pub const effects = EffectsType(Desktop){
@@ -98,9 +100,15 @@ pub const Desktop = struct {
     };
 
     /// Initializes the desktop in place: its filter points into its own fields.
-    pub fn init(desktop: *Desktop, client: notifications.Client, cgroup_required: []const u8) void {
+    pub fn init(
+        desktop: *Desktop,
+        client: notifications.Client,
+        cgroup_required: []const u8,
+        names_protected_user: []const []const u8,
+    ) void {
         assert(client.pending.count == 0);
         for (client.match_slots) |slot| assert(slot == null);
+        assert(names_protected_user.len <= config.names_protected_user_max);
         const uid = linux.getuid();
         for (
             policy.slices_admitted,
@@ -110,17 +118,23 @@ pub const Desktop = struct {
             cgroup.* = std.fmt.bufPrint(buffer, cgroup_format, .{ uid, uid, slice }) catch
                 unreachable;
         }
+        const names_protected = names_protected_fill(
+            &desktop.names_protected,
+            names_protected_user,
+        );
         desktop.client = client;
         desktop.events = .empty;
         desktop.filter = .{
             .uid = uid,
             .pid_own = linux.getpid(),
             .cgroups_admitted = &desktop.cgroups,
-            .names_protected = &policy.names_protected,
+            .names_protected = names_protected,
             .cgroup_required = cgroup_required,
         };
         assert(desktop.filter.pid_own > 0);
         assert(desktop.filter.cgroups_admitted.len == policy.slices_admitted.len);
+        assert(desktop.filter.names_protected.len ==
+            policy.names_protected.len + names_protected_user.len);
     }
 
     /// Releases the bus connection and every owned sd-bus slot.
@@ -201,10 +215,11 @@ pub const Desktop = struct {
     }
 
     /// The identity comes from the state file, and may name poomd itself, which the filter
-    /// never admits.
+    /// never admits. Protected names are ignored, so a process paused before its name was
+    /// protected stays poomd's to ask about.
     fn process_admitted(desktop: *Desktop, identity: process.Identity) bool {
         assert(identity.pid > 0);
-        const admitted = process_scan.admitted(&desktop.filter, identity);
+        const admitted = process_scan.admitted(&desktop.filter, identity, .{ .names = .ignored });
         if (admitted) assert(identity.pid != desktop.filter.pid_own);
         return admitted;
     }
@@ -336,3 +351,43 @@ pub const Desktop = struct {
         return 0;
     }
 };
+
+/// Copies the built-in protected names followed by `names_protected_user` into `table`, returning
+/// the combined slice.
+fn names_protected_fill(
+    table: *[names_protected_max][]const u8,
+    names_protected_user: []const []const u8,
+) []const []const u8 {
+    assert(names_protected_user.len <= config.names_protected_user_max);
+    const builtin_count = policy.names_protected.len;
+    @memcpy(table[0..builtin_count], &policy.names_protected);
+    for (names_protected_user, 0..) |name, index| {
+        assert(name.len > 0);
+        assert(name.len <= process_scan.name_length_max);
+        table[builtin_count + index] = name;
+    }
+    const total = builtin_count + names_protected_user.len;
+    assert(total <= names_protected_max);
+    return table[0..total];
+}
+
+test names_protected_fill {
+    // Built-in names always come first, followed by zero, some, or the maximum user names.
+    var table: [names_protected_max][]const u8 = undefined;
+    const none = names_protected_fill(&table, &.{});
+    try std.testing.expectEqual(policy.names_protected.len, none.len);
+    for (policy.names_protected, none) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
+
+    const user = [_][]const u8{ "qemu-system-x86", "Isolated Web Co" };
+    const some = names_protected_fill(&table, &user);
+    try std.testing.expectEqual(policy.names_protected.len + user.len, some.len);
+    try std.testing.expectEqualStrings("qemu-system-x86", some[policy.names_protected.len]);
+    try std.testing.expectEqualStrings("Isolated Web Co", some[policy.names_protected.len + 1]);
+
+    const full_user: [config.names_protected_user_max][]const u8 = @splat("worker");
+    const full = names_protected_fill(&table, &full_user);
+    try std.testing.expectEqual(names_protected_max, full.len);
+    try std.testing.expectEqualStrings("worker", full[names_protected_max - 1]);
+}

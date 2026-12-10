@@ -39,6 +39,12 @@ pub const Filter = struct {
     cgroup_required: []const u8,
 };
 
+pub const AdmittedOptions = struct {
+    /// Whether `Filter.names_protected` is enforced: a scan checks it; a restore ignores it so
+    /// a process paused before its name was protected stays poomd's to ask about.
+    names: enum { checked, ignored },
+};
+
 /// The most getdents64 calls for one scan of /proc.
 const directory_reads_max = 4096;
 /// The most lines /proc/PID/cgroup has: one a hierarchy, on a hybrid system with every
@@ -85,13 +91,50 @@ pub fn scan(filter: *const Filter, table: []Process) u32 {
 
 /// Whether the filter admits the process with this identity, whatever its state: for a process
 /// stopped already, which a scan skips. Checking the start time too rejects a reused PID.
-pub fn admitted(filter: *const Filter, identity: process.Identity) bool {
+pub fn admitted(
+    filter: *const Filter,
+    identity: process.Identity,
+    options: AdmittedOptions,
+) bool {
     assert(identity.pid > 0);
     var entry: Process = undefined;
-    _ = process_read(filter, identity.pid, &entry) orelse return false;
+    _ = process_read(filter, identity.pid, &entry, options) orelse return false;
     assert(entry.identity.pid == identity.pid);
     assert(entry.name_length > 0);
     return entry.identity.eql(identity);
+}
+
+/// Copies `raw` into `output` as valid, printable UTF-8, replacing each byte that is not with
+/// '?'. When `raw` is longer than `output`, it stops at a UTF-8 character boundary.
+pub fn text_sanitize(raw: []const u8, output: []u8) u32 {
+    assert(output.len <= std.math.maxInt(u32));
+    const limit = @min(raw.len, output.len);
+    var index: usize = 0;
+    for (0..limit) |_| {
+        if (index >= limit) break;
+        const length = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
+        if (length > 1) {
+            if (index + length <= raw.len) {
+                const sequence = raw[index..][0..length];
+                if (std.unicode.utf8Decode(sequence)) |codepoint| {
+                    if (index + length > output.len) break;
+                    if (codepoint_printable(codepoint)) {
+                        @memcpy(output[index..][0..length], sequence);
+                    } else {
+                        @memset(output[index..][0..length], '?');
+                    }
+                    index += length;
+                    continue;
+                } else |_| {}
+            }
+        }
+        const byte = raw[index];
+        output[index] = if (std.ascii.isPrint(byte)) byte else '?';
+        index += 1;
+    }
+    assert(index <= limit);
+    assert(std.unicode.utf8ValidateSlice(output[0..index]));
+    return @intCast(index);
 }
 
 /// The kernel's name for a process, made safe to show and to record: a byte that is not part of
@@ -104,28 +147,9 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
         name[0] = '?';
         return 1;
     }
-    var index: usize = 0;
-    for (0..raw.len) |_| {
-        if (index == raw.len) break;
-        const length = std.unicode.utf8ByteSequenceLength(raw[index]) catch 1;
-        if (length > 1 and index + length <= raw.len) {
-            const sequence = raw[index..][0..length];
-            if (std.unicode.utf8Decode(sequence)) |codepoint| {
-                if (codepoint_printable(codepoint)) {
-                    @memcpy(name[index..][0..length], sequence);
-                } else {
-                    @memset(name[index..][0..length], '?');
-                }
-                index += length;
-                continue;
-            } else |_| {}
-        }
-        const byte = raw[index];
-        name[index] = if (std.ascii.isPrint(byte)) byte else '?';
-        index += 1;
-    }
-    assert(index == raw.len);
-    return @intCast(raw.len);
+    const length = text_sanitize(raw, name);
+    assert(length == raw.len);
+    return @intCast(length);
 }
 
 /// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal. It
@@ -203,7 +227,8 @@ fn entries_scan(filter: *const Filter, entries: []const u8, table: []Process, co
         if (pid == filter.pid_own) continue;
         if (count_new == table.len) return count_new;
         // Only running processes: one stopped already, traced or exiting is no candidate.
-        const state = process_read(filter, pid, &table[count_new]) orelse continue;
+        const state = process_read(filter, pid, &table[count_new], .{ .names = .checked }) orelse
+            continue;
         if (state == .running) count_new += 1;
     }
     assert(count_new >= count);
@@ -212,10 +237,16 @@ fn entries_scan(filter: *const Filter, entries: []const u8, table: []Process, co
 }
 
 /// Fills `entry` and returns the process's state when `filter` admits `pid`, by its cgroup, its
-/// user and its name; null when it does not, or cannot be read. After the cheap cgroup pre-check,
-/// all three files are read relative to one `/proc/PID` directory descriptor so a reused PID
-/// cannot pair one process's cgroup or size with another's identity.
-fn process_read(filter: *const Filter, pid: linux.pid_t, entry: *Process) ?process.State {
+/// user and, when `options.names` is `.checked`, its name; null when it does not, or cannot be
+/// read. After the cheap cgroup pre-check, all three files are read relative to one `/proc/PID`
+/// directory descriptor so a reused PID cannot pair one process's cgroup or size with another's
+/// identity.
+fn process_read(
+    filter: *const Filter,
+    pid: linux.pid_t,
+    entry: *Process,
+    options: AdmittedOptions,
+) ?process.State {
     assert(pid > 0);
     if (pid == filter.pid_own) return null;
 
@@ -240,7 +271,10 @@ fn process_read(filter: *const Filter, pid: linux.pid_t, entry: *Process) ?proce
         .name = undefined,
     };
     entry.name_length = name_sanitize(stat.name, &entry.name);
-    if (name_protected(filter, entry.name_slice())) return null;
+    switch (options.names) {
+        .checked => if (name_protected(filter, entry.name_slice())) return null,
+        .ignored => {},
+    }
 
     assert(entry.identity.pid == pid);
     assert(entry.name_length > 0);
@@ -276,6 +310,8 @@ fn cgroup_admitted(filter: *const Filter, cgroup_file: []const u8) bool {
 fn name_protected(filter: *const Filter, name: []const u8) bool {
     assert(name.len <= name_length_max);
     for (filter.names_protected) |protected| {
+        assert(protected.len > 0);
+        assert(protected.len <= name_length_max);
         if (std.mem.eql(u8, name, protected)) return true;
     }
     return false;
@@ -347,6 +383,39 @@ test name_sanitize {
     }
 }
 
+test text_sanitize {
+    // Empty input, strings longer than a process name, control/bidi bytes, and clean truncation at
+    // multi-byte UTF-8 boundaries when the output buffer is shorter than the input.
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqual(0, text_sanitize("", &buffer));
+    try std.testing.expectEqual(0, text_sanitize("abc", buffer[0..0]));
+
+    const long_len = text_sanitize("firefox\x1b[31m-developer-edition", &buffer);
+    try std.testing.expectEqualStrings("firefox?[31m-developer-edition", buffer[0..long_len]);
+
+    // A complete 2-byte Cyrillic letter or 4-byte emoji that would cross `output.len` stops cleanly
+    // before it, leaving valid UTF-8 without trailing '?' bytes.
+    const cut_two = text_sanitize("a\xd0\xbf", buffer[0..2]);
+    try std.testing.expectEqualStrings("a", buffer[0..cut_two]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buffer[0..cut_two]));
+
+    const cut_four = text_sanitize("a\xf0\x9f\x98\x80", buffer[0..3]);
+    try std.testing.expectEqualStrings("a", buffer[0..cut_four]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buffer[0..cut_four]));
+
+    const cut_first = text_sanitize("\xd0\xbf", buffer[0..1]);
+    try std.testing.expectEqual(0, cut_first);
+
+    // An unprintable multi-byte sequence crossing `output.len` stops cleanly too.
+    const cut_rlo = text_sanitize("a\xe2\x80\xae", buffer[0..3]);
+    try std.testing.expectEqualStrings("a", buffer[0..cut_rlo]);
+
+    // An invalid sequence at the boundary still replaces its invalid lead byte with '?'.
+    const cut_invalid = text_sanitize("a\xd0x", buffer[0..2]);
+    try std.testing.expectEqualStrings("a?", buffer[0..cut_invalid]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buffer[0..cut_invalid]));
+}
+
 var test_scan_table: [4096]Process = undefined;
 
 test "scan and admitted: find this test's own process, and reject a mismatched start time" {
@@ -371,7 +440,56 @@ test "scan and admitted: find this test's own process, and reject a mismatched s
         if (entry.identity.pid == pid) identity_found = entry.identity;
     }
     const identity = identity_found.?;
-    try std.testing.expect(admitted(&filter, identity));
+    try std.testing.expect(admitted(&filter, identity, .{ .names = .checked }));
+    try std.testing.expect(admitted(&filter, identity, .{ .names = .ignored }));
     const reused = process.Identity{ .pid = pid, .start_ticks = identity.start_ticks + 1 };
-    try std.testing.expect(!admitted(&filter, reused));
+    try std.testing.expect(!admitted(&filter, reused, .{ .names = .checked }));
+    try std.testing.expect(!admitted(&filter, reused, .{ .names = .ignored }));
+}
+
+test "scan and admitted: a protected name is skipped by scan, admitted when names are ignored" {
+    // Protect this test process's own sanitized kernel name: `scan` and `admitted(.checked)` must
+    // skip it, while `admitted(.ignored)` still admits it and enforces start_ticks, uid, pid_own
+    // and cgroup.
+    const pid = linux.getpid();
+    const cgroup_file = procfs.cgroup_read(pid).?;
+    const cgroup_path = cgroup_v2_path(cgroup_file).?;
+    var cgroup_buffer: [linux.PATH_MAX]u8 = undefined;
+    const cgroup = cgroup_buffer[0..cgroup_path.len];
+    @memcpy(cgroup, cgroup_path);
+
+    const stat = procfs.stat_read(pid).?;
+    var name_buffer: [name_length_max]u8 = undefined;
+    const name_length = name_sanitize(stat.name, &name_buffer);
+    const name_own = name_buffer[0..name_length];
+    const identity = process.Identity{ .pid = pid, .start_ticks = stat.start_ticks };
+
+    const filter = Filter{
+        .uid = linux.getuid(),
+        .pid_own = if (pid == 1) 2 else 1,
+        .cgroups_admitted = &.{cgroup},
+        .names_protected = &.{name_own},
+        .cgroup_required = "",
+    };
+    const count = scan(&filter, &test_scan_table);
+    for (test_scan_table[0..count]) |entry| {
+        try std.testing.expect(entry.identity.pid != pid);
+    }
+    try std.testing.expect(!admitted(&filter, identity, .{ .names = .checked }));
+    try std.testing.expect(admitted(&filter, identity, .{ .names = .ignored }));
+
+    const reused = process.Identity{ .pid = pid, .start_ticks = identity.start_ticks + 1 };
+    try std.testing.expect(!admitted(&filter, reused, .{ .names = .ignored }));
+
+    var filter_own = filter;
+    filter_own.pid_own = pid;
+    try std.testing.expect(!admitted(&filter_own, identity, .{ .names = .ignored }));
+
+    var filter_uid = filter;
+    filter_uid.uid = linux.getuid() +% 1;
+    try std.testing.expect(!admitted(&filter_uid, identity, .{ .names = .ignored }));
+
+    var filter_cgroup = filter;
+    filter_cgroup.cgroup_required = "cgroup-that-does-not-match-poomd-test";
+    try std.testing.expect(!admitted(&filter_cgroup, identity, .{ .names = .ignored }));
 }
