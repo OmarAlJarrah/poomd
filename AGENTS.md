@@ -304,16 +304,7 @@ updates the README.
 - `std.mem.sort` compares an element with itself from 1024 elements up: a comparator must not
   assert that its arguments differ.
 
-## Commits
+## Commits, pull requests and issues
 
-Write commit messages that inform the reader: what changed and why, in sentences. A pull request
-description is not in `git blame`, so it does not replace the commit message.
-
-- **The subject** is imperative, 72 characters at most, with no full stop.
-- **One logical change** a commit, and a pull request. Every hunk traces to what the change is
-  for; a cleanup or a bug it neither needs nor exposes is a change of its own.
-- **Done means nothing left to find.** Review the final state of the branch, not an earlier one.
-  Fix every defect you know of, or say in the code and the description why it stays: "minor" is
-  a severity, not a permission.
-- **On its own terms.** Titles, messages and descriptions state the problem, the change and the
-  reason, with no session artifacts, internal finding IDs or "audit" framing.
+CONTRIBUTING.md holds the rules for every commit, pull request and issue. Read it before you
+commit, open a pull request or file an issue.
