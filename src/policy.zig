@@ -71,6 +71,26 @@ pub const Assessment = struct {
 /// it: test workers run side by side grow alike, and are one runaway.
 pub const growers_alike_divisor = 2;
 
+const mib_bytes = 1024 * 1024;
+const gib_bytes = 1024 * mib_bytes;
+
+/// A process the user resumed, spared until it reaches `mark_bytes(size_bytes_resumed)`.
+pub const Spared = struct {
+    identity: Identity,
+    size_bytes_resumed: u64,
+};
+
+/// The size from which a spared process may be paused again: the larger of twice its size at
+/// the resume and that size plus 1 GiB, saturating.
+pub fn mark_bytes(size_bytes_resumed: u64) u64 {
+    const doubled = size_bytes_resumed +| size_bytes_resumed;
+    const plus_gib = size_bytes_resumed +| gib_bytes;
+    const mark = @max(doubled, plus_gib);
+    assert(mark >= size_bytes_resumed);
+    assert(mark >= gib_bytes);
+    return mark;
+}
+
 /// RAM available at the next check, `interval_ms` away, if it keeps falling at the rate it fell
 /// since the last check, `elapsed_ms` ago. When it did not fall, it stays as it is.
 pub fn available_project(options: struct {
@@ -162,8 +182,10 @@ pub const GrowerSearch = struct {
     processes: []const Process,
     /// Each process's size when the window started: `sizes_carry`'s.
     sizes_bytes_start: []const u64,
-    spared: []const Identity,
-    paused: []const Identity,
+    /// Processes resumed by the user, skipped while below their marks.
+    spared: []const Spared,
+    /// Processes already paused, quitting, or reported: never chosen.
+    excluded: []const Identity,
     growth_bytes_min: u64,
 };
 
@@ -202,13 +224,26 @@ fn grower_biggest(search: GrowerSearch, chosen: []const u32, growth_bytes_min: u
         if (growth_bytes < growth_bytes_min) continue;
         if (growth_bytes <= grower_growth_bytes) continue;
         if (std.mem.indexOfScalar(u32, chosen, @intCast(index)) != null) continue;
-        if (identities_contain(search.spared, entry.identity)) continue;
-        if (identities_contain(search.paused, entry.identity)) continue;
+        if (spared_below_mark(search.spared, entry.identity, entry.size_bytes)) continue;
+        if (identities_contain(search.excluded, entry.identity)) continue;
         grower = @intCast(index);
         grower_growth_bytes = growth_bytes;
     }
     if (grower == null) assert(grower_growth_bytes == 0);
     return grower;
+}
+
+/// Whether `identity` is spared and has not yet reached its mark. A saturated mark at the top
+/// of u64 spares the process at every size.
+pub fn spared_below_mark(spared: []const Spared, identity: Identity, size_bytes: u64) bool {
+    assert(identity.pid > 0);
+    for (spared) |entry| {
+        if (!entry.identity.eql(identity)) continue;
+        const mark = mark_bytes(entry.size_bytes_resumed);
+        if (mark == std.math.maxInt(u64)) return true;
+        return size_bytes < mark;
+    }
+    return false;
 }
 
 /// Splits the growers of one check into groups of one name each, keeping the biggest first.
@@ -309,6 +344,17 @@ test groups_split {
     try testing.expectEqual(0, groups[0]);
 }
 
+test mark_bytes {
+    // At 0 the mark is 1 GiB; under 1 GiB it adds 1 GiB; from 1 GiB it doubles; near max u64
+    // it saturates.
+    try testing.expectEqual(1 * gib, mark_bytes(0));
+    try testing.expectEqual(1 * gib + 512 * mib, mark_bytes(512 * mib));
+    try testing.expectEqual(2 * gib, mark_bytes(1 * gib));
+    try testing.expectEqual(6 * gib, mark_bytes(3 * gib));
+    try testing.expectEqual(std.math.maxInt(u64), mark_bytes(std.math.maxInt(u64) - 1));
+    try testing.expectEqual(std.math.maxInt(u64), mark_bytes(std.math.maxInt(u64)));
+}
+
 test growers_find {
     // The largest process grew a little and the runaway grew most: greedy takes the runaway,
     // alone, since the other grew less than half as much.
@@ -322,20 +368,47 @@ test growers_find {
         .processes = &processes,
         .sizes_bytes_start = &sizes_bytes_start,
         .spared = &.{},
-        .paused = &.{},
+        .excluded = &.{},
         .growth_bytes_min = 32 * mib,
     };
     var growers: [4]u32 = undefined;
     try testing.expectEqual(1, growers_find(search, &growers));
     try testing.expectEqual(1, growers[0]);
 
-    // A spared process is never chosen again, nor a paused one: the next grower is.
-    var excluded = search;
-    excluded.spared = &.{.{ .pid = 2, .start_ticks = 20 }};
-    try testing.expectEqual(1, growers_find(excluded, &growers));
+    // A spared process below its mark is skipped; once at its mark it is chosen again; a
+    // saturated mark is never chosen again; an excluded process is always skipped.
+    var spared_below = search;
+    spared_below.spared = &.{.{
+        .identity = .{ .pid = 2, .start_ticks = 20 },
+        .size_bytes_resumed = 100 * mib, // Mark is 1124 MiB, above 1100 MiB.
+    }};
+    try testing.expectEqual(1, growers_find(spared_below, &growers));
     try testing.expectEqual(0, growers[0]);
-    excluded.spared = &.{};
-    excluded.paused = &.{.{ .pid = 2, .start_ticks = 20 }};
+
+    var spared_at_mark = search;
+    spared_at_mark.spared = &.{.{
+        .identity = .{ .pid = 2, .start_ticks = 20 },
+        .size_bytes_resumed = 76 * mib, // Mark is 1100 MiB, equal to current size.
+    }};
+    try testing.expectEqual(1, growers_find(spared_at_mark, &growers));
+    try testing.expectEqual(1, growers[0]);
+
+    var saturated_procs = [_]Process{process_test(2, 20, std.math.maxInt(u64))};
+    const saturated_starts = [_]u64{0};
+    const saturated_search = GrowerSearch{
+        .processes = &saturated_procs,
+        .sizes_bytes_start = &saturated_starts,
+        .spared = &.{.{
+            .identity = .{ .pid = 2, .start_ticks = 20 },
+            .size_bytes_resumed = std.math.maxInt(u64) - 10,
+        }},
+        .excluded = &.{},
+        .growth_bytes_min = 32 * mib,
+    };
+    try testing.expectEqual(0, growers_find(saturated_search, &growers));
+
+    var excluded = search;
+    excluded.excluded = &.{.{ .pid = 2, .start_ticks = 20 }};
     try testing.expectEqual(1, growers_find(excluded, &growers));
     try testing.expectEqual(0, growers[0]);
 
@@ -363,7 +436,7 @@ test "growers_find: growers alike come together, biggest first, as many as there
         .processes = &processes,
         .sizes_bytes_start = &.{ 100 * mib, 100 * mib, 100 * mib, 100 * mib },
         .spared = &.{},
-        .paused = &.{},
+        .excluded = &.{},
         .growth_bytes_min = 32 * mib,
     };
     var growers: [4]u32 = undefined;
@@ -374,25 +447,31 @@ test "growers_find: growers alike come together, biggest first, as many as there
 }
 
 test "growers_find: matches a brute-force search on random tables" {
-    // Random sizes, spared processes and room, checked against the simplest search there is:
-    // every process's growth, sorted, and cut at half the biggest.
+    // Random sizes, spared processes with marks, excluded processes and room, checked against
+    // the simplest search: every eligible process's growth, sorted, and cut at half the biggest.
     var prng = std.Random.DefaultPrng.init(0x900d);
     const random = prng.random();
     var processes: [64]Process = undefined;
     var sizes_bytes_start: [64]u64 = undefined;
     for (0..1000) |_| {
         for (&processes, &sizes_bytes_start, 1..) |*entry, *size_bytes_start, pid| {
-            size_bytes_start.* = random.intRangeAtMost(u64, 0, 200) * mib;
-            const size_bytes = random.intRangeAtMost(u64, 0, 300) * mib;
+            size_bytes_start.* = random.intRangeAtMost(u64, 0, 2000) * mib;
+            const size_bytes = random.intRangeAtMost(u64, 0, 3000) * mib;
             entry.* = process_test(@intCast(pid), 1, size_bytes);
         }
-        const spared = [_]Identity{.{ .pid = random.intRangeAtMost(i32, 1, 64), .start_ticks = 1 }};
-        const paused = [_]Identity{.{ .pid = random.intRangeAtMost(i32, 1, 64), .start_ticks = 1 }};
+        const spared = [_]Spared{.{
+            .identity = .{ .pid = random.intRangeAtMost(i32, 1, 64), .start_ticks = 1 },
+            .size_bytes_resumed = random.intRangeAtMost(u64, 0, 2000) * mib,
+        }};
+        const excluded = [_]Identity{.{
+            .pid = random.intRangeAtMost(i32, 1, 64),
+            .start_ticks = 1,
+        }};
         const search = GrowerSearch{
             .processes = &processes,
             .sizes_bytes_start = &sizes_bytes_start,
             .spared = &spared,
-            .paused = &paused,
+            .excluded = &excluded,
             .growth_bytes_min = 32 * mib,
         };
         var growers: [8]u32 = undefined;
@@ -412,8 +491,8 @@ test "growers_find: matches a brute-force search on random tables" {
 fn growths_brute_force(search: GrowerSearch, growths: []u64) usize {
     var count: usize = 0;
     for (search.processes, search.sizes_bytes_start) |*entry, size_bytes_start| {
-        if (identities_contain(search.spared, entry.identity)) continue;
-        if (identities_contain(search.paused, entry.identity)) continue;
+        if (spared_below_mark(search.spared, entry.identity, entry.size_bytes)) continue;
+        if (identities_contain(search.excluded, entry.identity)) continue;
         const growth_bytes = entry.size_bytes -| size_bytes_start;
         if (growth_bytes < search.growth_bytes_min) continue;
         growths[count] = growth_bytes;
