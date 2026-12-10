@@ -249,6 +249,8 @@ test {
     _ = @import("dbus/sd_bus.zig");
     _ = @import("desktop.zig");
     _ = @import("event.zig");
+    _ = @import("integration_grower.zig");
+    _ = @import("integration_notifications.zig");
     _ = @import("linux/clock.zig");
     _ = @import("linux/process.zig");
     _ = @import("linux/process_scan.zig");
