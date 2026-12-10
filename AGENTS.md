@@ -42,7 +42,7 @@ Small blocks, each with one job and its own tests.
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
-| `testdata/tidy-planted.zig` | Each of tidy's rules broken once, for tidy's own test. Nothing compiles it. |
+| `testdata/tidy-planted.zig` | Tidy's rules broken on purpose, for tidy's own test. Nothing compiles it. |
 
 ## Behaviour is injected as functions
 
@@ -146,9 +146,12 @@ When tidy is wrong, fix tidy, with a test for the case it missed; do not work ar
 
 A rule that recognizes nothing leaves a clean tree clean, and passes. So each rule, a value of
 tidy's `Rule`, has a plant in `testdata/tidy-planted.zig`: a line that breaks it on purpose and
-ends by naming the finding it must draw (`draws: line_columns`). Tidy's test holds it to exactly
-those findings, and fails on a rule with no plant: a new rule comes with one. No comment in the
-code exempts a line from a rule; an exception is a change to tidy, with its reason beside it.
+ends by naming the finding it must draw (`draws: line_columns`). A rule about a whole file draws
+its finding at line 0, which the test names itself, and the test adds the two plants the file
+does not hold: a line that is not UTF-8, and a main.zig that imports nothing. Tidy's test holds
+it to exactly those findings, and fails on a rule with no plant: a new rule comes with one. No
+comment in the code exempts a line from a rule; an exception is a change to tidy, with its
+reason beside it.
 
 ### Enforced by review
 
