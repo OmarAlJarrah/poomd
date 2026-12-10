@@ -60,7 +60,8 @@ const Setting = struct {
     value_max: u32,
 };
 
-const settings = [_]Setting{
+/// README.md's settings table shows each, with its default and range (`readme.zig`).
+pub const settings = [_]Setting{
     .{
         .variable = "POOMD_LOW_PERCENT",
         .field = "available_percent_low",

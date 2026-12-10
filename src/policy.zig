@@ -15,15 +15,14 @@ pub const slices_admitted = [_][]const u8{ "app.slice", "background.slice" };
 /// Terminals and multiplexers, as the kernel names them in at most 15 characters: pausing one
 /// would freeze every session inside it. A server that renames itself is listed by the name it
 /// takes ("tmux: server"), and a long name as the kernel cuts it ("gnome-terminal-" for
-/// gnome-terminal-server). And the system monitor, which the question opens.
-pub const names_protected = [_][]const u8{
+/// gnome-terminal-server). README.md lists them by the start of each name (`readme.zig`).
+pub const names_terminal = [_][]const u8{
     "alacritty",
     "foot",
     "ghostty",
     "gnome-terminal-",
     "kitty",
     "konsole",
-    "plasma-systemmo",
     "ptyxis",
     "ptyxis-agent",
     "screen",
@@ -36,8 +35,15 @@ pub const names_protected = [_][]const u8{
     "zellij",
 };
 
+/// The system monitor, which the question opens, as the kernel cuts plasma-systemmonitor.
+pub const name_monitor = "plasma-systemmo";
+
+/// The processes never paused: the terminals, and the system monitor, so that it always opens.
+pub const names_protected = names_terminal ++ [_][]const u8{name_monitor};
+
 comptime {
     for (names_protected) |name| assert(name.len <= name_length_max);
+    for (names_terminal) |name| assert(!std.mem.eql(u8, name, name_monitor));
     for (slices_admitted) |slice| assert(std.mem.endsWith(u8, slice, ".slice"));
 }
 

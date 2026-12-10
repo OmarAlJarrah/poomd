@@ -256,6 +256,7 @@ test {
     _ = @import("log.zig");
     _ = @import("policy.zig");
     _ = @import("question.zig");
+    _ = @import("readme.zig");
     _ = @import("state_file.zig");
     _ = @import("stdx/bounded_array.zig");
 }

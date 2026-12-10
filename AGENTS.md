@@ -33,6 +33,7 @@ Small blocks, each with one job and its own tests.
 | `src/state_file.zig` | The state file's records, line format, atomic save and load. |
 | `src/event.zig` | What the bus callbacks record for the next tick. |
 | `src/log.zig` | One line on standard error, silent in tests. |
+| `src/readme.zig` | What README.md tells users that the code decides, checked while compiling. |
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
@@ -63,6 +64,11 @@ Prefer a failed build to a runtime check. What poomd already checks while compil
   the code, and refuses to run when the variables are set.
 - Every buffer's size is derived from the longest thing it holds: formats, widest numbers,
   longest names.
+- The README agrees with the code (`readme.zig`, which embeds it): a row of its settings table
+  for each setting, with its default and range; a word in its list of terminals for each of
+  `policy.names_terminal`; and each default its sentences state. A figure there is written from
+  the code's value, never copied, so a change to the value fails the build until the README
+  follows.
 
 ## Platform
 
@@ -70,7 +76,7 @@ CachyOS and Arch Linux with KDE Plasma come first; Debian and Ubuntu may follow.
 assumptions about the platform where they are listed here, so that a port changes few places:
 
 - **Plasma.** The system monitor's command (`desktop.zig`'s `monitor_argv`) and its 15-character
-  name among `policy.names_protected`. The notification server is any freedesktop one.
+  name, `policy.name_monitor`. The notification server is any freedesktop one.
 - **systemd.** A user manager with `app.slice`, `background.slice` and `session.slice`, under
   `/user.slice/user-UID.slice/user@UID.service/` in cgroup v2; libsystemd's sd-bus. Arch ships
   `libsystemd.so` in `systemd-libs`; Debian needs `libsystemd-dev` to link. The unit's sandboxing
