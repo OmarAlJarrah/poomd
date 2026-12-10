@@ -50,6 +50,8 @@ pub const Subject = struct {
     process: Process,
     /// Null for a pause restored after a restart.
     growth: ?Growth,
+    /// Set when the process was paused again after reaching its resume mark.
+    size_bytes_resumed: ?u64,
     /// Whether the process was seen stopped, after which running again means someone resumed it.
     stopped_seen: bool,
 };
@@ -74,6 +76,8 @@ pub const Buffers = struct {
 const summary_single_format = "Paused {s}";
 const summary_group_format = "Paused {d} {s} processes";
 const line_growth_format = "{s} (PID {d}): grew {s} within {d}.{d} s, to {s}.";
+const line_doubled_format = "{s} (PID {d}): doubled since you resumed it, from {s} to {s} " ++
+    "(grew {s} within {d}.{d} s).";
 const line_restored_format = "{s} (PID {d}): {s}, paused before poomd restarted.";
 const line_command_prefix = "\nCommand: ";
 const line_directory_prefix = "\nDirectory: ";
@@ -121,9 +125,14 @@ const summary_length_max = @max(summary_single_length_max, summary_group_length_
 
 const line_growth_length_max = line_growth_format.len - "{s}{d}{s}{d}.{d}{s}".len +
     name_escaped_length_max + pid_digits_max + size_length_max + span_length_max + size_length_max;
+const line_doubled_length_max: usize = line_doubled_format.len - "{s}{d}{s}{s}{s}{d}.{d}".len +
+    name_escaped_length_max + pid_digits_max + 3 * size_length_max + span_length_max;
 const line_restored_length_max = line_restored_format.len - "{s}{d}{s}".len +
     name_escaped_length_max + pid_digits_max + size_length_max;
-const line_member_length_max: usize = @max(line_growth_length_max, line_restored_length_max);
+const line_member_length_max: usize = @max(
+    line_growth_length_max,
+    @max(line_doubled_length_max, line_restored_length_max),
+);
 const line_command_length_max: usize = line_command_prefix.len +
     command_length_max * entity_length_max;
 const line_directory_length_max: usize = line_directory_prefix.len +
@@ -304,12 +313,28 @@ fn member_line_write(
         var growth_buffer: [size_length_max]u8 = undefined;
         const grew = size_format(growth.bytes, &growth_buffer);
         const span = span_tenths(growth.within_ms);
+        if (subject.size_bytes_resumed) |resumed_bytes| {
+            var resumed_buffer: [size_length_max]u8 = undefined;
+            const resumed = size_format(resumed_bytes, &resumed_buffer);
+            break :line std.fmt.bufPrint(buffer, line_doubled_format, .{
+                name_escaped,
+                subject.process.identity.pid,
+                resumed,
+                size,
+                grew,
+                span.whole,
+                span.tenth,
+            }) catch unreachable;
+        }
         break :line std.fmt.bufPrint(buffer, line_growth_format, .{
             name_escaped, subject.process.identity.pid, grew, span.whole, span.tenth, size,
         }) catch unreachable;
-    } else std.fmt.bufPrint(buffer, line_restored_format, .{
-        name_escaped, subject.process.identity.pid, size,
-    }) catch unreachable;
+    } else line: {
+        assert(subject.size_bytes_resumed == null);
+        break :line std.fmt.bufPrint(buffer, line_restored_format, .{
+            name_escaped, subject.process.identity.pid, size,
+        }) catch unreachable;
+    };
     assert(line.len <= line_member_length_max);
     return line;
 }
@@ -418,6 +443,7 @@ test text_write {
     var subject = Subject{
         .process = process_test("node", 4242, size_bytes),
         .growth = .{ .bytes = growth_bytes, .within_ms = 6500 },
+        .size_bytes_resumed = null,
         .stopped_seen = true,
     };
     const full_description = Description{
@@ -483,10 +509,26 @@ test text_write {
         no_memory,
     );
 
+    // A process paused again after being resumed says it doubled since the resume.
+    subject = .{
+        .process = process_test("node", 4242, size_bytes),
+        .growth = .{ .bytes = growth_bytes, .within_ms = 6500 },
+        .size_bytes_resumed = 2 * gib,
+        .stopped_seen = true,
+    };
+    const doubled = text_write(&.{subject}, &.{.empty}, null, &buffers).body;
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        doubled,
+        "node (PID 4242): doubled since you resumed it, from 2.0 GiB to 4.1 GiB " ++
+            "(grew 1.8 GiB within 6.5 s).\n",
+    ));
+
     // Markup in name, command, directory and application is escaped in the body.
     subject = .{
         .process = process_test("<b>&x</b>", 7, 1 * gib),
         .growth = null,
+        .size_bytes_resumed = null,
         .stopped_seen = true,
     };
     const markup_desc = Description{
@@ -515,11 +557,13 @@ test "text_write: a group shares matching facts and fits the largest possible gr
         .{
             .process = process_test("node", 101, 2 * gib),
             .growth = .{ .bytes = 1 * gib, .within_ms = 500 },
+            .size_bytes_resumed = null,
             .stopped_seen = true,
         },
         .{
             .process = process_test("node", 102, 1 * gib),
             .growth = .{ .bytes = 512 * mib, .within_ms = 500 },
+            .size_bytes_resumed = null,
             .stopped_seen = true,
         },
     };
@@ -573,6 +617,7 @@ test "text_write: a group shares matching facts and fits the largest possible gr
         entry.* = .{
             .process = process_test("&&&&&&&&&&&&&&&", std.math.maxInt(i32), max_u64),
             .growth = .{ .bytes = max_u64, .within_ms = max_u64 },
+            .size_bytes_resumed = max_u64,
             .stopped_seen = true,
         };
         desc.* = .{ .command = &max_cmd, .directory = &max_dir, .application = &max_app };

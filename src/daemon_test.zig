@@ -321,7 +321,9 @@ test "a grower is paused, asked about, and killed on the answer" {
     try testing.expect(simulation.closed(7));
 }
 
-test "resume spares the process: it is not paused again however it grows" {
+test "resume spares the process until it doubles" {
+    // Process 100 is paused at 2 GiB and resumed: its mark is 4 GiB. Growing to 3.9 GiB while
+    // memory is low and falling leaves it alone; reaching 4.0 GiB pauses it again and says so.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
@@ -331,12 +333,23 @@ test "resume spares the process: it is not paused again however it grows" {
     try testing.expectEqual(1, simulation.signaled_count(100, .@"resume"));
     try testing.expectEqual(0, daemon.pauses_count());
     try testing.expectEqual(1, daemon.spared.count);
+    try testing.expectEqual(2 * gib, daemon.spared.get(0).size_bytes);
 
-    simulation.grow(100, 1 * gib);
+    simulation.grow(100, 2 * gib - 100 * mib); // 3.9 GiB, still below its 4 GiB mark.
     simulation.available_set(available_low_bytes - 1 * gib);
     daemon.tick(&.{}, 2000);
     try testing.expectEqual(1, simulation.signaled_count(100, .stop));
     try testing.expectEqual(0, daemon.pauses_count());
+
+    simulation.grow(100, 100 * mib); // Reaches 4.0 GiB mark while memory is low and falling.
+    simulation.available_set(available_low_bytes - 2 * gib);
+    daemon.tick(&.{}, 2500);
+    try testing.expectEqual(2, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(1, daemon.pauses_count());
+    try testing.expectEqual(0, daemon.spared.count);
+    try testing.expectEqual(2, simulation.questions.count);
+    const second_resumed = simulation.questions.get(1).subjects.get(0).size_bytes_resumed.?;
+    try testing.expectEqual(2 * gib, second_resumed);
 }
 
 test "a process resumed elsewhere is spared, and its notification closed" {
@@ -590,8 +603,8 @@ test "restore adopts the stopped processes it admits, spares running ones, drops
         .{ .paused = .{ .process = simulation.get(101).process, .notification_id = 0 } },
         .{ .paused = .{ .process = simulation.get(102).process, .notification_id = 0 } },
         .{ .paused = .{ .process = gone_process, .notification_id = 12 } },
-        .{ .spared = simulation.identity_of(50) },
-        .{ .spared = gone },
+        .{ .spared = .{ .process = simulation.get(50).process } },
+        .{ .spared = .{ .process = gone_process } },
     };
     daemon.restore(&records);
     try testing.expect(simulation.closed(9)); // The previous run's notification.
@@ -622,9 +635,9 @@ test "restore: a process listed both paused and spared is paused, and a kill ans
     var daemon: Daemon = undefined;
     daemon.init(&simulation, &config_test);
     const records = [_]state_file.Record{
-        .{ .spared = simulation.identity_of(100) },
+        .{ .spared = .{ .process = simulation.get(100).process } },
         .{ .paused = .{ .process = simulation.get(100).process, .notification_id = 0 } },
-        .{ .spared = simulation.identity_of(101) },
+        .{ .spared = .{ .process = simulation.get(101).process } },
     };
     daemon.restore(&records);
     try testing.expectEqual(1, daemon.pauses_count());
@@ -1320,4 +1333,141 @@ test "a member never seen stopped never triggers a rewrite" {
     daemon.tick(&.{}, 1500);
     daemon.tick(&.{}, 2000);
     try testing.expectEqual(1, simulation.questions.count);
+}
+
+test "resuming a process again sets a new mark from its new size" {
+    // Resumed at 2 GiB -> paused again at 4 GiB -> resumed again sets mark to 8 GiB: 7.9 GiB is
+    // spared, 8.0 GiB pauses a third time with size_bytes_resumed = 4 GiB.
+    var simulation = Simulation.empty;
+    var config = config_test;
+    config.pauses_per_episode_max = pauses_max;
+    simulation.process_add(50, 2 * gib);
+    simulation.process_add(100, 1 * gib);
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    simulation.grow(100, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+
+    simulation.grow(100, 2 * gib); // 4 GiB: pauses second time.
+    simulation.available_set(available_low_bytes - 500 * mib);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(2, simulation.signaled_count(100, .stop));
+    tick_with(&daemon, reply_from_owner(2, 8), 2500);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 8, .answer = .@"resume" } }, 3000);
+    try testing.expectEqual(4 * gib, daemon.spared.get(0).size_bytes);
+
+    simulation.grow(100, 4 * gib - 100 * mib); // 7.9 GiB, below 8 GiB mark.
+    simulation.available_set(available_low_bytes - 1 * gib);
+    daemon.tick(&.{}, 3500);
+    try testing.expectEqual(2, simulation.signaled_count(100, .stop));
+
+    simulation.grow(100, 100 * mib); // 8.0 GiB: pauses third time.
+    simulation.available_set(available_low_bytes - 1500 * mib);
+    daemon.tick(&.{}, 4000);
+    try testing.expectEqual(3, simulation.signaled_count(100, .stop));
+    const third_resumed = simulation.questions.get(2).subjects.get(0).size_bytes_resumed.?;
+    try testing.expectEqual(4 * gib, third_resumed);
+}
+
+test "a process resumed elsewhere is spared at its pause size until it doubles" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+
+    simulation.get(100).state = .running; // External SIGCONT.
+    daemon.tick(&.{}, 1500);
+    try testing.expectEqual(1, daemon.spared.count);
+    try testing.expectEqual(2 * gib, daemon.spared.get(0).size_bytes);
+
+    simulation.grow(100, 2 * gib); // Doubles to 4 GiB while memory is low and falling.
+    simulation.available_set(available_low_bytes - 1 * gib);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(2, simulation.signaled_count(100, .stop));
+}
+
+test "a spared process that shrinks keeps its original mark, and ignores non-low memory" {
+    // Resumed at 2 GiB (mark 4 GiB), shrinks to 1 GiB, then grows to 3 GiB (still below 4 GiB
+    // mark -> not paused). Growing to 5 GiB while memory is not low also does nothing.
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+
+    simulation.get(100).process.size_bytes = 1 * gib;
+    daemon.tick(&.{}, 2000);
+    simulation.grow(100, 2 * gib); // 3 GiB, still under 4 GiB mark.
+    simulation.available_set(available_low_bytes - 1 * gib);
+    daemon.tick(&.{}, 2500);
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+
+    simulation.available_set(20 * gib); // Memory recovers (not low).
+    simulation.grow(100, 2 * gib); // 5 GiB, past mark, but memory is plentiful.
+    daemon.tick(&.{}, 3000);
+    try testing.expectEqual(1, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(0, daemon.pauses_count());
+}
+
+test "a reused PID does not inherit the old process's spared mark" {
+    var simulation = Simulation.empty;
+    var daemon: Daemon = undefined;
+    try scenario_pause(&simulation, &daemon);
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+
+    // Replace PID 100 with a new start_ticks at 500 MiB, then grow it by 200 MiB (well under the
+    // old 4 GiB mark): it must be paused as a brand new process.
+    simulation.get(100).process.identity.start_ticks += 99;
+    simulation.get(100).process.size_bytes = 500 * mib;
+    daemon.tick(&.{}, 2000);
+    simulation.grow(100, 200 * mib);
+    simulation.available_set(available_low_bytes - 1 * gib);
+    daemon.tick(&.{}, 2500);
+    try testing.expectEqual(2, simulation.signaled_count(100, .stop));
+    try testing.expectEqual(null, simulation.questions.get(1).subjects.get(0).size_bytes_resumed);
+}
+
+test "a full spared table evicts the oldest entry and a restored mark stays enforced" {
+    // Restoring 4 spared processes fills spared_max (4): PID 10 is spared at 2 GiB (mark 4 GiB),
+    // so growing to 3 GiB does not pause it. Sparing a 5th process evicts PID 10, making it
+    // eligible again below 4 GiB.
+    var simulation = Simulation.empty;
+    for ([_]i32{ 10, 11, 12, 13, 14 }) |pid| simulation.process_add(pid, 2 * gib);
+    simulation.get(14).state = .stopped;
+    var daemon: Daemon = undefined;
+    daemon.init(&simulation, &config_test);
+    daemon.restore(&.{
+        .{ .spared = .{ .process = simulation.get(10).process } },
+        .{ .spared = .{ .process = simulation.get(11).process } },
+        .{ .spared = .{ .process = simulation.get(12).process } },
+        .{ .spared = .{ .process = simulation.get(13).process } },
+        .{ .paused = .{ .process = simulation.get(14).process, .notification_id = 0 } },
+    });
+    try testing.expectEqual(4, daemon.spared.count);
+
+    simulation.available_set(available_near_bytes);
+    daemon.tick(&.{}, 0);
+    // PID 10 grows to 3 GiB while memory is low and falling: restored 4 GiB mark spares it.
+    simulation.grow(10, 1 * gib);
+    simulation.available_set(available_low_bytes);
+    daemon.tick(&.{}, 500);
+    try testing.expectEqual(0, simulation.signaled_count(10, .stop));
+
+    // Resuming PID 14 spares it and evicts PID 10 (the oldest spared record).
+    tick_with(&daemon, reply_from_owner(1, 7), 1000);
+    tick_with(&daemon, .{ .action = .{ .notification_id = 7, .answer = .@"resume" } }, 1500);
+    try testing.expectEqual(4, daemon.spared.count);
+
+    simulation.grow(10, 500 * mib); // 3.5 GiB, still under old 4 GiB mark, now eligible.
+    simulation.available_set(available_low_bytes - 500 * mib);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(1, simulation.signaled_count(10, .stop));
+    try testing.expectEqual(null, simulation.questions.get(1).subjects.get(0).size_bytes_resumed);
 }
