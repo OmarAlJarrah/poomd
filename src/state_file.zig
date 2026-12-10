@@ -47,14 +47,14 @@ pub fn save(path: [:0]const u8, path_new: [:0]const u8, records: []const Record)
     assert(length <= text_length_max);
     if (!file_write(path_new, text_buffer[0..length])) return false;
     if (linux.errno(linux.rename(path_new, path)) != .SUCCESS) {
-        new_remove(path_new);
+        save_new_remove(path_new);
         return false;
     }
     return true;
 }
 
 /// Removes the new file that a failed save leaves, so that none lies about half written.
-fn new_remove(path_new: [:0]const u8) void {
+fn save_new_remove(path_new: [:0]const u8) void {
     assert(path_new[0] == '/');
     const removed = linux.errno(linux.unlink(path_new));
     if (removed != .SUCCESS) {
@@ -86,16 +86,16 @@ pub fn load(paths: Paths, records: []Record) u32 {
         .failed => {
             // The processes it lists as paused stay stopped, and nothing asks about them: a scan
             // skips stopped processes, which may be someone else's. Issue #20 tracks the fix.
-            unreadable_set_aside(paths);
+            load_unreadable_set_aside(paths);
             return 0;
         },
     };
-    return records_decode(.{ .text = text, .path = paths.path, .records = records });
+    return load_records_decode(.{ .text = text, .path = paths.path, .records = records });
 }
 
 /// Moves an unreadable file aside. An earlier one there gives way, and the log says so: of the
 /// two, the newer names the processes more likely to be paused still.
-fn unreadable_set_aside(paths: Paths) void {
+fn load_unreadable_set_aside(paths: Paths) void {
     assert(paths.path_unreadable.len > paths.path.len);
     const fd = linux.AT.FDCWD;
     const flags = linux.RENAME{ .NOREPLACE = true, .EXCHANGE = false, .WHITEOUT = false };
@@ -129,7 +129,7 @@ fn unreadable_set_aside(paths: Paths) void {
 }
 
 /// The records in `text`, read from `path`, which only the log names.
-fn records_decode(options: struct {
+fn load_records_decode(options: struct {
     text: []const u8,
     path: []const u8,
     records: []Record,
@@ -272,12 +272,12 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
     }
     assert(written <= bytes.len);
     if (written < bytes.len) {
-        new_remove(path);
+        save_new_remove(path);
         return false;
     }
     closed = true;
     if (linux.errno(linux.close(fd)) != .SUCCESS) {
-        new_remove(path);
+        save_new_remove(path);
         return false;
     }
     return true;
@@ -348,12 +348,12 @@ test "line_decode: malformed lines are refused" {
     for (malformed) |line| try testing.expectEqual(null, line_decode(line));
 }
 
-test "records_decode: empty, blank and malformed lines do not hide valid records" {
+test "load_records_decode: empty, blank and malformed lines do not hide valid records" {
     // Empty and all-newline files decode to zero records without exhausting the line loop.
     var records: [4]Record = undefined;
     const path = "/test/poomd.state";
     inline for (.{ "", "\n", "\n\n" }) |empty| {
-        const decoded = records_decode(.{ .text = empty, .path = path, .records = &records });
+        const decoded = load_records_decode(.{ .text = empty, .path = path, .records = &records });
         try testing.expectEqual(0, decoded);
     }
 
@@ -361,7 +361,7 @@ test "records_decode: empty, blank and malformed lines do not hide valid records
     // record must still be read rather than cut off by the record limit.
     const blanks: [records_max + 2]u8 = @splat('\n');
     const text = blanks ++ "garbage\n" ++ "paused 42 100 200 7 app\n";
-    const count = records_decode(.{ .text = text, .path = path, .records = &records });
+    const count = load_records_decode(.{ .text = text, .path = path, .records = &records });
     try testing.expectEqual(1, count);
     try testing.expectEqual(42, records[0].paused.process.identity.pid);
     try testing.expectEqualStrings("app", records[0].paused.process.name_slice());

@@ -111,7 +111,7 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
         if (length > 1 and index + length <= raw.len) {
             const sequence = raw[index..][0..length];
             if (std.unicode.utf8Decode(sequence)) |codepoint| {
-                if (codepoint_printable(codepoint)) {
+                if (name_sanitize_codepoint_printable(codepoint)) {
                     @memcpy(name[index..][0..length], sequence);
                 } else {
                     @memset(name[index..][0..length], '?');
@@ -141,7 +141,7 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
 /// joiner, and the codepoints kept for more of them. Those ranges come from Perl's tables, as
 /// start and end-plus-one pairs: `perl -MUnicode::UCD=prop_invlist -e 'printf "%X ", $_ for
 /// prop_invlist("Default_Ignorable_Code_Point")'`.
-fn codepoint_printable(codepoint: u21) bool {
+fn name_sanitize_codepoint_printable(codepoint: u21) bool {
     assert(codepoint >= 0x80);
     assert(codepoint <= 0x10FFFF);
     return switch (codepoint) {
