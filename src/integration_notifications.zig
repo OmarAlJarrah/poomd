@@ -202,10 +202,10 @@ const Server = struct {
         const actions = actions_read(call, &actions_buffer) orelse return read_error(0);
 
         const notification_id: u32 = if (replaces_id > 0) id: {
-            server.notification_id_last = @max(server.notification_id_last, replaces_id);
             server.schedule.presses_cancel(replaces_id);
             break :id replaces_id;
         } else id: {
+            if (server.notification_id_last == std.math.maxInt(u32)) return read_error(0);
             server.notification_id_last += 1;
             break :id server.notification_id_last;
         };
@@ -270,7 +270,6 @@ const Server = struct {
         now_ms: u64,
     ) void {
         assert(notification_id > 0);
-        assert(notification_id <= server.notification_id_last);
         defer _ = sd_bus.sd_bus_message_unref(call);
         const id: c_uint = notification_id;
         if (sd_bus.sd_bus_reply_method_return(call, "u", id) < 0) {
@@ -380,24 +379,36 @@ fn actions_read(
     call: *Message,
     buffer: *[actions_log_max]u8,
 ) ?struct { count: u32, text: []const u8 } {
-    if (sd_bus.sd_bus_message_enter_container(call, 'a', "s") < 0) return null;
+    if (sd_bus.sd_bus_message_enter_container(call, 'a', "s") <= 0) return null;
     var count: u32 = 0;
     var length: usize = 0;
-    for (0..actions_strings_max) |_| {
+    var truncated = false;
+    var ended = false;
+    for (0..actions_strings_max + 1) |_| {
         var entry: [*:0]const u8 = undefined;
         const got = sd_bus.sd_bus_message_read_basic(call, 's', @ptrCast(&entry));
         if (got < 0) return null;
-        if (got == 0) break;
+        if (got == 0) {
+            ended = true;
+            break;
+        }
+        if (count == actions_strings_max) return null; // Too many action strings.
         const text = std.mem.span(entry);
         const separator: []const u8 = if (count == 0) "" else if (count % 2 == 1) "=" else ", ";
-        if (length + separator.len + text.len <= buffer.len) {
-            @memcpy(buffer[length..][0..separator.len], separator);
-            length += separator.len;
-            @memcpy(buffer[length..][0..text.len], text);
-            length += text.len;
+        if (!truncated) {
+            if (length + separator.len + text.len <= buffer.len) {
+                @memcpy(buffer[length..][0..separator.len], separator);
+                length += separator.len;
+                @memcpy(buffer[length..][0..text.len], text);
+                length += text.len;
+            } else {
+                truncated = true;
+            }
         }
         count += 1;
     }
+    if (!ended) return null;
+    if (count % 2 != 0) return null; // Actions must be key/label pairs.
     if (sd_bus.sd_bus_message_exit_container(call) < 0) return null;
     assert(length <= buffer.len);
     assert(count <= actions_strings_max);
