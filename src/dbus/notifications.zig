@@ -288,8 +288,11 @@ pub const Client = struct {
     ) ?u64 {
         // Every pass over received messages ends by closing the strangers' notifications.
         assert(client.strangers.count == 0);
+        // A full table gives up a call to make room only once the new one is sent: a send that
+        // fails keeps it, and the reply sd-bus would otherwise drop.
+        var stale_index: ?u32 = null;
         if (client.pending.full()) {
-            if (!client.notify_send_pending_evict()) return null;
+            stale_index = client.notify_send_pending_stale() orelse return null;
         }
         const message = client.notify_message(notification) orelse return null;
         defer _ = sd_bus.sd_bus_message_unref(message);
@@ -305,27 +308,33 @@ pub const Client = struct {
         );
         if (sent < 0) return null;
         assert(slot != null); // sd-bus sets the slot whenever it sends.
+        if (stale_index) |index| {
+            const removed = client.pending.swap_remove(index);
+            assert(removed.request <= client.owner_left_request_max);
+            _ = sd_bus.sd_bus_slot_unref(removed.slot);
+        }
+        assert(!client.pending.full());
         client.request_last += 1;
         client.pending.push(.{ .request = client.request_last, .slot = slot.? });
         assert(client.request_last > client.owner_left_request_max);
         return client.request_last;
     }
 
-    /// Makes room in `pending` by releasing its oldest call, when that call went to a server
-    /// that has left the name, whose reply sd-bus then drops; false when it went to the server
-    /// that has the name. The oldest goes first: a call sent as the name changed hands may have
-    /// reached the server that has it now, and such a call is the newest of those sent before.
-    fn notify_send_pending_evict(client: *Client) bool {
+    /// The index of the call in `pending` to release for room: its oldest, when that call went
+    /// to a server that has left the name, whose reply sd-bus then drops; null when it went to
+    /// the server that has the name. The oldest goes first: a call sent as the name changed
+    /// hands may have reached the server that has it now, and such a call is the newest of
+    /// those sent before.
+    fn notify_send_pending_stale(client: *const Client) ?u32 {
         assert(client.pending.count > 0);
+        const entries = client.pending.slice();
         var oldest: u32 = 0;
-        for (client.pending.slice(), 0..) |entry, index| {
-            if (entry.request < client.pending.get(oldest).request) oldest = @intCast(index);
+        for (entries, 0..) |entry, index| {
+            if (entry.request < entries[oldest].request) oldest = @intCast(index);
         }
-        if (client.pending.get(oldest).request > client.owner_left_request_max) return false;
-        const removed = client.pending.swap_remove(oldest);
-        assert(removed.request <= client.owner_left_request_max);
-        _ = sd_bus.sd_bus_slot_unref(removed.slot);
-        return true;
+        if (entries[oldest].request > client.owner_left_request_max) return null;
+        assert(oldest < client.pending.count);
+        return oldest;
     }
 
     /// The reply to a `notify_send` call, inside the callback it was sent with, by the call it
