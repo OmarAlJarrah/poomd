@@ -22,7 +22,7 @@
 //! 192 KiB: 4096 processes of 40 bytes, and beside each its size when the window started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
-//! 275HX with 31 GiB of RAM: /proc/meminfo is 1.7 KiB, and a check takes 39 to 48 us of CPU with
+//! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with
 //! the wait around it. A scan reads the cgroup files of some 560 processes, and the status and
 //! stat files of those in the two slices, 104 of which qualify, in 1.2 ms of CPU. One thread
 //! faults memory in at 4.4 GB/s in small pages, and at 14 GB/s in huge pages once memory is
