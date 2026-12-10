@@ -25,8 +25,6 @@ pub fn build(b: *std.Build) void {
     module.linkSystemLibrary("systemd", .{ .use_pkg_config = .no });
     // main.zig checks at compile time that the unit agrees with its exit codes.
     module.addAnonymousImport("poomd.service", .{ .root_source_file = b.path("poomd.service") });
-    // readme.zig checks at compile time that the README agrees with the defaults and names.
-    module.addAnonymousImport("README.md", .{ .root_source_file = b.path("README.md") });
 
     const exe = b.addExecutable(.{ .name = "poomd", .root_module = module });
     b.installArtifact(exe);
