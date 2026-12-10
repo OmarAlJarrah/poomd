@@ -106,6 +106,8 @@ comptime {
 /// server shows the notification all the same, with buttons poomd would not know. A call that
 /// never returns ends when the server leaves the bus, which replies with an error for it; its
 /// slot is owned here and capped at `pending_max` so a hung server cannot leak unbounded slots.
+/// A server that keeps the name and never answers leaves its question unasked for good, which
+/// issue #22 tracks.
 const notify_timeout_us = std.math.maxInt(u64);
 
 const Pending = struct {

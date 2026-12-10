@@ -241,7 +241,8 @@ fn file_write(path: [:0]const u8, bytes: []const u8) bool {
     assert(bytes.len <= text_length_max);
 
     // A symbolic link in place of the file fails the open rather than redirect the write, and a
-    // FIFO fails it rather than hang poomd until something reads.
+    // FIFO fails it rather than hang poomd until something reads. Anything but a regular file
+    // there, these two included, then fails every save until removed, which issue #21 tracks.
     const opened = linux.open(path, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,

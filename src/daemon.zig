@@ -258,6 +258,9 @@ pub fn DaemonType(
         /// ignored. One sent after the change and before poomd read it reached the server that
         /// has the name, and the reply to it is closed, as one that no pause waits for.
         fn server_change(daemon: *Daemon, owner_left: bool, now_ms: u64) void {
+            // A notification already shown is not closed: a close sent to the name reaches the
+            // new server. If the old server stays on the bus, its question stays on screen with
+            // buttons that do nothing, which issue #24 tracks.
             for (daemon.pauses.slice_mutable()) |*pause| {
                 // A reply sets the notification and ends the request together.
                 if (pause.request != 0) assert(pause.notification_id == 0);
@@ -569,6 +572,7 @@ pub fn DaemonType(
             // poomd was down numbers its notifications afresh, so the ID may name another
             // application's, which this closes; while poomd runs, a server change saves the ID
             // as 0. Left open, the question stays on screen for good, its buttons doing nothing.
+            // Issue #25 tracks recording the server that issued the ID.
             if (notification_id != 0) effects.question_close(daemon.context, notification_id);
             // The file is poomd's own, but a stale or edited one must not take it past its filter,
             // which never admits poomd itself.
