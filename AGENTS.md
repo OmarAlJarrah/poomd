@@ -290,7 +290,9 @@ freezes until the kernel's OOM killer acts.
    leave the grower paused (state `T` in `/proc/PID/stat`), broadcast and sent to poomd alone
    with `--destination=`, poomd's unique name from `busctl --address=... list --unique`. So must
    a NameOwnerChanged that names another owner, sent to poomd alone before it asks: with `quit 0
-   3000`, the server's own press must still quit.
+   3000`, the server's own press must still quit. For watch-only mode, run with
+   `POOMD_WATCH_ONLY=1` and verify the grower is reported once and grows to its cap without ever
+   entering state `T`.
 8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.
 

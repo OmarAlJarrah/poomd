@@ -297,7 +297,28 @@ pub const Desktop = struct {
     }
 
     fn note_send(desktop: *Desktop, note: *const question.Note) void {
-        const text = question.note_write(note, &desktop.note_buffers);
+        var described = note.*;
+        var descriptions: [question.members_max]question.Description = undefined;
+        if (note.* == .watched) {
+            assert(note.watched.descriptions.len == 0);
+            const subjects = note.watched.subjects;
+            assert(subjects.len > 0);
+            assert(subjects.len <= question.members_max);
+            for (
+                subjects,
+                descriptions[0..subjects.len],
+                desktop.describe_buffers[0..subjects.len],
+            ) |*subject, *description, *buffers| {
+                assert(!subject.stopped_seen); // Watch-only never reads cmdline on running tasks.
+                description.* = process_describe.describe(subject.process.identity, .{
+                    .stopped = false,
+                    .home = desktop.home,
+                    .cgroups_admitted = desktop.filter.cgroups_admitted,
+                }, buffers);
+            }
+            described.watched.descriptions = descriptions[0..subjects.len];
+        }
+        const text = question.note_write(&described, &desktop.note_buffers);
         assert(text.summary.len > 0);
         assert(text.body.len > 0);
         const notification = notifications.Notification{

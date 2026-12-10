@@ -22,8 +22,9 @@
 //! two reads a file. When sending a question, each paused member adds reads of /proc/PID/cmdline
 //! (once stopped), /proc/PID/cwd, /proc/PID/cgroup and /proc/PID/stat. Each quitting process adds
 //! one read of /proc/PID/stat and /proc/PID/status a check for at most 5 s; an outcome note reuses
-//! the check's meminfo reading. Each of the two scan tables takes 192 KiB: 4096 processes of 40
-//! bytes, and beside each its size when the window started.
+//! the check's meminfo reading. Watch-only mode also scans while reported processes remain in the
+//! episode, and omits /proc/PID/cmdline when describing them. Each of the two scan tables takes
+//! 192 KiB: 4096 processes of 40 bytes, and beside each its size when the window started.
 //!
 //! Measured at 82ef8fc, under CachyOS and Plasma with Linux 7.3, on a 24-thread Core Ultra 9
 //! 275HX with 31 GiB of RAM: /proc/meminfo is 1.6 KiB, and a check takes 39 to 48 us of CPU with
@@ -82,9 +83,14 @@ pub fn main() noreturn {
     if (build_options.test_switches) {
         log.info("a build for tests: POOMD_ONLY_CGROUP and POOMD_TEST_ANSWER are read", .{});
     }
-    log.info("watching: pauses the biggest growers below {d}% of RAM available while it falls", .{
-        config.available_percent_low,
-    });
+    if (config.watch_only) {
+        log.info("watching only: reports what it would pause, pauses nothing", .{});
+    } else {
+        log.info(
+            "watching: pauses the biggest growers below {d}% of RAM available while it falls",
+            .{config.available_percent_low},
+        );
+    }
     // The watch loop has no end: main returns noreturn, which the compiler holds it to.
     while (true) {
         const tick_ms = clock.monotonic_ms();
