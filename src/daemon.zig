@@ -531,7 +531,11 @@ pub fn DaemonType(
         fn pause_restore(daemon: *Daemon, subject: *const Process, notification_id: u32) void {
             assert(subject.identity.pid > 0);
             // The notification belonged to the previous run, which can no longer act on it:
-            // close it even if the process exited while poomd was down.
+            // close it even if the process exited while poomd was down. The ID is not checked:
+            // the file does not record which server issued it. A server that restarted while
+            // poomd was down numbers its notifications afresh, so the ID may name another
+            // application's, which this closes; while poomd runs, a server change saves the ID
+            // as 0. Left open, the question stays on screen for good, its buttons doing nothing.
             if (notification_id != 0) effects.question_close(daemon.context, notification_id);
             // The file is poomd's own, but a stale or edited one must not take it past its filter,
             // which never admits poomd itself.
