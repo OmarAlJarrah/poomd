@@ -85,7 +85,10 @@ pub const Client = struct {
         if (sd_bus.sd_bus_open_user(&bus_open) < 0) return null;
         assert(bus_open != null); // sd-bus sets the bus whenever it succeeds.
         const bus = bus_open.?;
-        if (sd_bus.sd_bus_set_method_call_timeout(bus, call_timeout_us) < 0) return null;
+        if (sd_bus.sd_bus_set_method_call_timeout(bus, call_timeout_us) < 0) {
+            _ = sd_bus.sd_bus_flush_close_unref(bus);
+            return null;
+        }
         return .{ .bus = bus, .call_timeout_us = call_timeout_us };
     }
 
@@ -155,6 +158,7 @@ pub const Client = struct {
         defer _ = sd_bus.sd_bus_message_unref(reply);
         var notification_id: c_uint = 0;
         if (sd_bus.sd_bus_message_read(reply, "u", &notification_id) <= 0) return null;
+        if (notification_id == 0) return null;
         return notification_id;
     }
 
@@ -177,9 +181,8 @@ pub const Client = struct {
         if (sd_bus.sd_bus_message_append(message, "u", @as(c_uint, notification_id)) < 0) {
             return false;
         }
-        // No callback: sd-bus then asks the server for no reply.
-        const timeout_us = client.call_timeout_us;
-        return sd_bus.sd_bus_call_async(client.bus, null, message, null, null, timeout_us) >= 0;
+        // A null cookie marks the unsealed message NO_REPLY_EXPECTED so the server need not reply.
+        return sd_bus.sd_bus_send(client.bus, message, null) >= 0;
     }
 
     /// Routes the server's ActionInvoked and NotificationClosed signals, and its start or stop,
@@ -223,10 +226,9 @@ pub const Client = struct {
         return .connected;
     }
 
-    /// After a failed wait, which may be interrupted: whether the bus is gone, or the failure was
-    /// passing.
+    /// After a failed wait, which may be interrupted: whether the bus is ready, or closing/gone.
     fn connection(client: Client) Wait {
-        if (sd_bus.sd_bus_is_open(client.bus) > 0) return .connected;
+        if (sd_bus.sd_bus_is_ready(client.bus) > 0) return .connected;
         return .disconnected;
     }
 

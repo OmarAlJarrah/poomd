@@ -18,10 +18,12 @@ pub const Error = extern struct {
 pub const Callback = *const fn (?*Message, ?*anyopaque, ?*Error) callconv(.c) c_int;
 
 pub extern "c" fn sd_bus_open_user(bus: *?*Bus) c_int;
+pub extern "c" fn sd_bus_flush_close_unref(bus: ?*Bus) ?*Bus;
 pub extern "c" fn sd_bus_set_method_call_timeout(bus: *Bus, usec: u64) c_int;
-pub extern "c" fn sd_bus_is_open(bus: *Bus) c_int;
+pub extern "c" fn sd_bus_is_ready(bus: *Bus) c_int;
 pub extern "c" fn sd_bus_process(bus: *Bus, ret: ?*?*Message) c_int;
 pub extern "c" fn sd_bus_wait(bus: *Bus, timeout_usec: u64) c_int;
+pub extern "c" fn sd_bus_send(bus: *Bus, message: *Message, cookie: ?*u64) c_int;
 pub extern "c" fn sd_bus_add_match(
     bus: *Bus,
     slot: ?*?*Slot,

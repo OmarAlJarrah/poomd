@@ -135,6 +135,7 @@ pub const Desktop = struct {
     /// overran the deadline still gets one pass over the messages that came meanwhile.
     pub fn wait_until(desktop: *Desktop, deadline_ms: u64) notifications.Wait {
         assert(deadline_ms > 0);
+        assert(desktop.events.count == 0);
         for (0..wait_wakes_max) |_| {
             const now_ms = clock.monotonic_ms();
             const remaining_ms = if (now_ms < deadline_ms) deadline_ms - now_ms else 0;
@@ -142,7 +143,7 @@ pub const Desktop = struct {
             assert(remaining_ms <= config.interval_ms_max);
             const wait = desktop.client.wait(@intCast(remaining_ms));
             if (wait == .disconnected) return .disconnected;
-            if (remaining_ms == 0) return .connected;
+            if (clock.monotonic_ms() >= deadline_ms) return .connected;
         }
         const now_ms = clock.monotonic_ms();
         if (now_ms < deadline_ms) clock.sleep_ms(deadline_ms - now_ms);

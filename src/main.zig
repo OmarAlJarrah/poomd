@@ -66,6 +66,7 @@ pub const std_options: std.Options = .{
 
 pub fn main() noreturn {
     const config = config_read();
+    state_paths_init();
     desktop_open(config.cgroup_required);
     memory_lock();
     daemon.init(&desktop, &config);
@@ -138,8 +139,9 @@ comptime {
     }
     assert(Daemon.records_max <= state_file.records_max);
     // Startup waits at most five minutes for the notification server, timeouts included.
-    const attempt_ms_max = server_attempt_interval_ms + call_timeout_us / std.time.us_per_ms;
-    assert(server_attempts_max * attempt_ms_max <= 5 * 60 * std.time.ms_per_s);
+    const wait_ms_max = (server_attempts_max - 1) * server_attempt_interval_ms +
+        server_attempts_max * (call_timeout_us / std.time.us_per_ms);
+    assert(wait_ms_max <= 5 * 60 * std.time.ms_per_s);
 }
 
 var desktop: Desktop = undefined;
@@ -175,31 +177,17 @@ fn config_read() Config {
     };
 }
 
-/// Connects to the notification server, waiting for it while the session starts, and to the
-/// runtime directory where the state file lives.
-fn desktop_open(cgroup_required: []const u8) void {
-    const client = notifications.Client.open(call_timeout_us) orelse
-        exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
-    for (0..server_attempts_max) |attempt| {
-        if (client.server_check()) break;
-        log.info("no notification server yet (attempt {d} of {d})", .{
-            attempt + 1, server_attempts_max,
-        });
-        clock.sleep_ms(server_attempt_interval_ms);
-    } else {
-        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
-    }
-
-    desktop.init(client, cgroup_required);
-    if (!desktop.subscribe()) {
-        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
-    }
-
-    const runtime_directory = std.mem.span(std.c.getenv("XDG_RUNTIME_DIR") orelse
+/// Validates XDG_RUNTIME_DIR and formats the state file's paths before connecting to the bus, so
+/// a bad path fails at once rather than after waiting for the notification server.
+fn state_paths_init() void {
+    const runtime_directory_raw = std.mem.span(std.c.getenv("XDG_RUNTIME_DIR") orelse
         exit(.desktop_missing, "XDG_RUNTIME_DIR is not set", .{}));
-    if (!std.mem.startsWith(u8, runtime_directory, "/")) {
-        exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{runtime_directory});
+    if (!std.mem.startsWith(u8, runtime_directory_raw, "/")) {
+        exit(.config_invalid, "XDG_RUNTIME_DIR={s} is not an absolute path", .{
+            runtime_directory_raw,
+        });
     }
+    const runtime_directory = std.mem.trimEnd(u8, runtime_directory_raw, "/");
     state_path = std.mem.printSentinel(&state_path_buffer, "{s}/poomd.state", .{
         runtime_directory,
     }, 0) catch exit(.config_invalid, "XDG_RUNTIME_DIR is too long", .{});
@@ -208,6 +196,26 @@ fn desktop_open(cgroup_required: []const u8) void {
     }, 0) catch unreachable;
     assert(state_path[0] == '/');
     assert(state_path_new.len == state_path.len + ".new".len);
+}
+
+/// Connects to the notification server, waiting for it while the session starts.
+fn desktop_open(cgroup_required: []const u8) void {
+    const client = notifications.Client.open(call_timeout_us) orelse
+        exit(.desktop_missing, "no session bus: poomd asks before it acts", .{});
+    for (0..server_attempts_max) |attempt| {
+        if (client.server_check()) break;
+        log.info("no notification server yet (attempt {d} of {d})", .{
+            attempt + 1, server_attempts_max,
+        });
+        if (attempt + 1 < server_attempts_max) clock.sleep_ms(server_attempt_interval_ms);
+    } else {
+        exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
+    }
+
+    desktop.init(client, cgroup_required);
+    if (!desktop.subscribe()) {
+        exit(.desktop_missing, "could not subscribe to the notification server's signals", .{});
+    }
 }
 
 /// Locks poomd's memory, now and as it grows, or refuses to run: unlocked, poomd could be

@@ -135,6 +135,8 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
             };
         }
     }
+    assert(config.interval_ms >= 100);
+    assert(config.available_percent_low < 100);
     if (!options.test_switches) {
         inline for (.{ "POOMD_ONLY_CGROUP", "POOMD_TEST_ANSWER" }) |variable| {
             if (environment.get(variable)) |text| {
@@ -157,8 +159,6 @@ pub fn parse(environment: anytype, comptime options: ParseOptions) Result {
         config.answer_automatic = answer_automatic_parse(text) orelse
             return invalid_result("POOMD_TEST_ANSWER", text, .not_kill_or_resume);
     }
-    assert(config.interval_ms >= 100);
-    assert(config.available_percent_low < 100);
     return .{ .valid = config };
 }
 
@@ -166,8 +166,18 @@ fn number_parse(
     comptime setting: Setting,
     text: []const u8,
 ) union(enum) { valid: u32, invalid: Invalid } {
-    const value = std.fmt.parseInt(u32, text, 10) catch
+    if (text.len == 0) {
         return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
+    }
+    for (text) |character| {
+        if (!std.ascii.isDigit(character)) {
+            return .{ .invalid = invalid_of(setting.variable, text, .not_a_number) };
+        }
+    }
+    const value = std.fmt.parseInt(u32, text, 10) catch |err| return switch (err) {
+        error.Overflow => .{ .invalid = invalid_of(setting.variable, text, .above_maximum) },
+        error.InvalidCharacter => unreachable, // Every byte is an ASCII digit.
+    };
     if (value < setting.value_min) {
         return .{ .invalid = invalid_of(setting.variable, text, .below_minimum) };
     }
@@ -237,10 +247,13 @@ test "parse: invalid values are refused, with the reason" {
     const cases = [_]struct { name: []const u8, value: []const u8, reason: Invalid.Reason }{
         .{ .name = "POOMD_LOW_PERCENT", .value = "0", .reason = .below_minimum },
         .{ .name = "POOMD_LOW_PERCENT", .value = "100", .reason = .above_maximum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "99999999999", .reason = .above_maximum },
+        .{ .name = "POOMD_LOW_PERCENT", .value = "+15", .reason = .not_a_number },
         .{ .name = "POOMD_LOW_PERCENT", .value = "15%", .reason = .not_a_number },
         .{ .name = "POOMD_LOW_PERCENT", .value = "", .reason = .not_a_number },
         .{ .name = "POOMD_INTERVAL_MS", .value = "99", .reason = .below_minimum },
         .{ .name = "POOMD_INTERVAL_MS", .value = "10001", .reason = .above_maximum },
+        .{ .name = "POOMD_INTERVAL_MS", .value = "99999999999", .reason = .above_maximum },
         .{ .name = "POOMD_ONLY_CGROUP", .value = "", .reason = .empty },
         .{ .name = "POOMD_TEST_ANSWER", .value = "kill", .reason = .needs_only_cgroup },
     };
