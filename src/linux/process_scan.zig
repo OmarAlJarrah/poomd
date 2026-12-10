@@ -118,6 +118,7 @@ pub fn text_sanitize(raw: []const u8, output: []u8) u32 {
         index += 1;
     }
     assert(index == raw.len);
+    assert(std.unicode.utf8ValidateSlice(output[0..raw.len]));
     return @intCast(raw.len);
 }
 

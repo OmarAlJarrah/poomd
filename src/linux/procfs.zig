@@ -128,7 +128,13 @@ pub fn file_read_prefix_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8
     var length: usize = 0;
     for (0..file_reads_max) |_| {
         if (length == buffer.len) {
-            return .{ .bytes = buffer[0..length], .truncated = true };
+            // Probe one more byte to distinguish an exact fit from a longer file.
+            var extra: [1]u8 = undefined;
+            const probe = linux.read(fd, &extra, 1);
+            const probe_errno = linux.errno(probe);
+            if (probe_errno == .INTR) continue;
+            if (probe_errno != .SUCCESS) return null;
+            return .{ .bytes = buffer[0..length], .truncated = probe > 0 };
         }
         const got = linux.read(fd, buffer[length..].ptr, buffer.len - length);
         const read_errno = linux.errno(got);
@@ -152,7 +158,8 @@ pub fn readlink_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?[]con
 
     const got = linux.readlinkat(dir_fd, name, buffer.ptr, buffer.len);
     if (linux.errno(got) != .SUCCESS) return null;
-    if (got == 0 or got >= buffer.len) return null;
+    if (got == 0) return null;
+    if (got >= buffer.len) return null;
     assert(got < buffer.len);
     return buffer[0..got];
 }

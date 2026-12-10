@@ -109,9 +109,11 @@ pub fn command_format(
         &cmdline_sanitized,
     );
     const sanitized = cmdline_sanitized[0..sanitized_len];
-    if (!truncated and sanitized.len <= command_length_max) {
-        @memcpy(buffer[0..sanitized.len], sanitized);
-        return buffer[0..sanitized.len];
+    if (!truncated) {
+        if (sanitized.len <= command_length_max) {
+            @memcpy(buffer[0..sanitized.len], sanitized);
+            return buffer[0..sanitized.len];
+        }
     }
     const prefix_max = command_length_max - ellipsis.len;
     const prefix_end = utf8_prefix_end(sanitized, prefix_max);
@@ -222,7 +224,9 @@ fn home_shorten(raw: []const u8, home_raw: ?[]const u8, scratch: *[linux.PATH_MA
     const home = std.mem.trimEnd(u8, home_input, "/");
     if (home.len == 0) return raw; // HOME was "/" (or all slashes).
     if (!std.mem.startsWith(u8, raw, home)) return raw;
-    if (raw.len > home.len and raw[home.len] != '/') return raw;
+    if (raw.len > home.len) {
+        if (raw[home.len] != '/') return raw;
+    }
 
     const tail = raw[home.len..];
     assert(1 + tail.len <= scratch.len);
@@ -239,12 +243,14 @@ fn systemd_unescape(text: []const u8, output: []u8) []const u8 {
     for (0..text.len) |_| {
         if (in_index >= text.len) break;
         if (out_index == output.len) break;
-        if (in_index + 3 < text.len and text[in_index] == '\\' and text[in_index + 1] == 'x') {
-            if (hex_byte(text[in_index + 2], text[in_index + 3])) |byte| {
-                output[out_index] = byte;
-                out_index += 1;
-                in_index += 4;
-                continue;
+        if (in_index + 3 < text.len) {
+            if (text[in_index] == '\\' and text[in_index + 1] == 'x') {
+                if (hex_byte(text[in_index + 2 ..][0..2])) |byte| {
+                    output[out_index] = byte;
+                    out_index += 1;
+                    in_index += 4;
+                    continue;
+                }
             }
         }
         output[out_index] = text[in_index];
@@ -255,9 +261,9 @@ fn systemd_unescape(text: []const u8, output: []u8) []const u8 {
     return output[0..out_index];
 }
 
-fn hex_byte(high: u8, low: u8) ?u8 {
-    const hi = hex_digit(high) orelse return null;
-    const lo = hex_digit(low) orelse return null;
+fn hex_byte(digits: *const [2]u8) ?u8 {
+    const hi = hex_digit(digits[0]) orelse return null;
+    const lo = hex_digit(digits[1]) orelse return null;
     return (@as(u8, hi) << 4) | lo;
 }
 
@@ -328,9 +334,15 @@ test command_format {
     try testing.expectEqual(252 + ellipsis.len, utf8_cut.len);
     try testing.expect(std.mem.endsWith(u8, utf8_cut, ellipsis));
 
-    // Unprintable characters (newline, U+009B, U+202E, U+2028) become '?'.
-    const dirty = "a\nb\xc2\x9b\xe2\x80\xae\xe2\x80\xa8z";
-    try testing.expectEqualStrings("a?b????????z", command_format(dirty, false, &buffer));
+    // Truncated prefix always ends in "…", even when shorter than the display limit.
+    try testing.expectEqualStrings("node…", command_format("node", true, &buffer));
+    const truncated_over = command_format(&exact, true, &buffer);
+    try testing.expectEqual(command_length_max, truncated_over.len);
+    try testing.expect(std.mem.endsWith(u8, truncated_over, ellipsis));
+
+    // Unprintable characters and invalid UTF-8 (newline, 0xFF, U+009B, U+202E, U+2028) become '?'.
+    const dirty = "a\nb\xff\xc2\x9b\xe2\x80\xae\xe2\x80\xa8z";
+    try testing.expectEqualStrings("a?b?????????z", command_format(dirty, false, &buffer));
 }
 
 test directory_format {
@@ -371,7 +383,10 @@ test directory_format {
         directory_format("/tmp/gone (deleted)", "/home/omar", &buffer),
     );
 
-    // 129-byte path keeps the end with a leading "…", respecting UTF-8 boundaries.
+    // Exact 128-byte path stays intact; 129-byte path keeps the end with a leading "…".
+    var exact_path: [directory_length_max]u8 = @splat('a');
+    exact_path[0] = '/';
+    try testing.expectEqualStrings(&exact_path, directory_format(&exact_path, null, &buffer));
     var long_path: [directory_length_max + 1]u8 = @splat('a');
     long_path[0] = '/';
     @memcpy(long_path[directory_length_max - 3 ..][0..4], "/end");
@@ -391,9 +406,9 @@ test directory_format {
     try testing.expect(std.mem.startsWith(u8, utf8_cut, ellipsis));
     try testing.expect(utf8_cut.len <= directory_length_max);
 
-    // Unprintable characters become '?'.
-    const dirty = "/tmp/a\xc2\x9b\xe2\x80\xae\xe2\x80\xa8";
-    try testing.expectEqualStrings("/tmp/a????????", directory_format(dirty, null, &buffer));
+    // Unprintable characters and invalid UTF-8 become '?'.
+    const dirty = "/tmp/a\n\xff\xc2\x9b\xe2\x80\xae\xe2\x80\xa8";
+    try testing.expectEqualStrings("/tmp/a??????????", directory_format(dirty, null, &buffer));
 }
 
 test application_from_unit {
@@ -415,7 +430,12 @@ test application_from_unit {
         .{ .unit = "plasma-krunner.service", .app = "plasma-krunner" },
         .{ .unit = "probe-poomd-1.scope", .app = "probe-poomd-1" },
         .{ .unit = "custom-unit", .app = "custom-unit" },
-        .{ .unit = "bad\\xc2\\x9b\\xe2\\x80\\xae\\xe2\\x80\\xa8.service", .app = "bad????????" },
+        .{
+            .unit = "bad\\xc2\\x9b\\xe2\\x80\\xae\\xe2\\x80\\xa8\\x0a\\xff.service",
+            .app = "bad??????????",
+        },
+        .{ .unit = "malformed\\x\\x2\\xzz.service", .app = "malformed\\x\\x2\\xzz" },
+        .{ .unit = "app-dbus\\x2d:1.2\\x2d.slice", .app = "dbus-:1.2-" },
     };
     var buffer: [application_length_max]u8 = undefined;
     for (cases) |case| {

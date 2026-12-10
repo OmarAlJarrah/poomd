@@ -230,67 +230,63 @@ fn description_lines_write(
     assert(descriptions.len > 0);
     var length: usize = 0;
     if (descriptions[0].command.len > 0) {
-        length += labeled_line_write(
-            line_command_prefix,
-            descriptions[0].command,
-            escaped_buffer,
-            output[length..],
-        );
+        length += labeled_line_write(.{
+            .prefix = line_command_prefix,
+            .value = descriptions[0].command,
+            .escaped_buffer = escaped_buffer,
+            .output = output[length..],
+        });
     }
-    if (shared_directory(descriptions)) |directory| {
-        length += labeled_line_write(
-            line_directory_prefix,
-            directory,
-            escaped_buffer,
-            output[length..],
-        );
+    if (shared_field(descriptions, .directory, directory_length_max)) |directory| {
+        length += labeled_line_write(.{
+            .prefix = line_directory_prefix,
+            .value = directory,
+            .escaped_buffer = escaped_buffer,
+            .output = output[length..],
+        });
     }
-    if (shared_application(descriptions)) |application| {
-        length += labeled_line_write(
-            line_application_prefix,
-            application,
-            escaped_buffer,
-            output[length..],
-        );
+    if (shared_field(descriptions, .application, application_length_max)) |application| {
+        length += labeled_line_write(.{
+            .prefix = line_application_prefix,
+            .value = application,
+            .escaped_buffer = escaped_buffer,
+            .output = output[length..],
+        });
     }
     assert(length <= output.len);
     return length;
 }
 
-fn labeled_line_write(
+const LabeledLine = struct {
     prefix: []const u8,
     value: []const u8,
     escaped_buffer: *[escaped_length_max]u8,
     output: []u8,
-) usize {
-    assert(value.len > 0);
-    const escaped = markup_escape(value, escaped_buffer);
-    const total = prefix.len + escaped.len;
-    assert(total <= output.len);
-    @memcpy(output[0..prefix.len], prefix);
-    @memcpy(output[prefix.len..][0..escaped.len], escaped);
+};
+
+fn labeled_line_write(options: LabeledLine) usize {
+    assert(options.value.len > 0);
+    const escaped = markup_escape(options.value, options.escaped_buffer);
+    const total = options.prefix.len + escaped.len;
+    assert(total <= options.output.len);
+    @memcpy(options.output[0..options.prefix.len], options.prefix);
+    @memcpy(options.output[options.prefix.len..][0..escaped.len], escaped);
     return total;
 }
 
-fn shared_directory(descriptions: []const Description) ?[]const u8 {
+fn shared_field(
+    descriptions: []const Description,
+    comptime field: enum { directory, application },
+    comptime length_max: usize,
+) ?[]const u8 {
     assert(descriptions.len > 0);
-    const first = descriptions[0].directory;
+    const name = @tagName(field);
+    const first = @field(descriptions[0], name);
     if (first.len == 0) return null;
     for (descriptions[1..]) |*description| {
-        if (!std.mem.eql(u8, description.directory, first)) return null;
+        if (!std.mem.eql(u8, @field(description.*, name), first)) return null;
     }
-    assert(first.len <= directory_length_max);
-    return first;
-}
-
-fn shared_application(descriptions: []const Description) ?[]const u8 {
-    assert(descriptions.len > 0);
-    const first = descriptions[0].application;
-    if (first.len == 0) return null;
-    for (descriptions[1..]) |*description| {
-        if (!std.mem.eql(u8, description.application, first)) return null;
-    }
-    assert(first.len <= application_length_max);
+    assert(first.len <= length_max);
     return first;
 }
 
@@ -542,6 +538,24 @@ test "text_write: a group shares matching facts and fits the largest possible gr
         "6% of RAM (2.0 GiB) is available.\n" ++
         "They are paused, and keep their memory until you choose.";
     try std.testing.expectEqualStrings(expected, text.body);
+
+    // Shared directory with differing applications keeps only directory; empty member omits both.
+    const shared_dir_only = [_]Description{
+        .{ .command = "node big.js", .directory = "~/repo", .application = "Alacritty" },
+        .{ .command = "node small.js", .directory = "~/repo", .application = "Zed" },
+    };
+    const body_dir = text_write(&group, &shared_dir_only, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_dir, "\nDirectory: ~/repo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body_dir, "Application:") == null);
+
+    const one_empty = [_]Description{
+        .{ .command = "", .directory = "~/repo", .application = "Alacritty" },
+        .empty,
+    };
+    const body_empty = text_write(&group, &one_empty, null, &buffers).body;
+    try std.testing.expect(std.mem.indexOf(u8, body_empty, "Command:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body_empty, "Directory:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body_empty, "Application:") == null);
 
     // Worst-case full group with max-length escaped command, directory, application, and numbers.
     const max_u64 = std.math.maxInt(u64);
