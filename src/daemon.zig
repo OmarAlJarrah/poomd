@@ -277,11 +277,7 @@ pub fn DaemonType(
             window.free_bytes_peak = @max(window.free_bytes_peak, free_bytes);
             var paused_count: u32 = 0;
             if (assessment.low and assessment.falling) {
-                paused_count = daemon.growers_pause(
-                    current_index,
-                    now_ms - window.start_ms,
-                    now_ms,
-                );
+                paused_count = daemon.growers_pause(current_index, now_ms);
             }
             // After a pause, what the paused processes took is no longer a fall to act on.
             if (paused_count > 0 or now_ms - window.start_ms >= daemon.config.window_ms) {
@@ -339,10 +335,13 @@ pub fn DaemonType(
 
         /// Pauses the biggest grower in the window, and with it every other that grew at least
         /// half as much, as far as the episode allows. Returns how many it paused.
-        fn growers_pause(daemon: *Daemon, current_index: u1, within_ms: u64, now_ms: u64) u32 {
+        fn growers_pause(daemon: *Daemon, current_index: u1, now_ms: u64) u32 {
             const episode_left = daemon.config.pauses_per_episode_max - daemon.episode_pause_count;
             if (episode_left == 0) return 0;
             assert(episode_left <= limits.pauses_max);
+            const window = daemon.window.?;
+            assert(now_ms >= window.start_ms);
+            const within_ms = now_ms - window.start_ms;
 
             var paused: [limits.pauses_max]Identity = undefined;
             for (daemon.pauses.slice(), 0..) |*pause, index| {
