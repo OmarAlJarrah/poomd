@@ -65,6 +65,8 @@ const path_length_max = "/proc/".len + 10 + "/cgroup".len + 1;
 
 var file_buffer: [8 * 1024]u8 = undefined;
 var path_buffer: [path_length_max]u8 = undefined;
+/// What this file's buffers take, for main to hold poomd's static memory to its limit.
+pub const buffers_bytes = @sizeOf(@TypeOf(file_buffer)) + @sizeOf(@TypeOf(path_buffer));
 
 comptime {
     assert(std.math.maxInt(linux.pid_t) == 2147483647); // 10 digits, as path_length_max assumes.
@@ -88,7 +90,7 @@ pub fn file_read_result(path: [*:0]const u8, buffer: []u8) FileRead {
 
 /// Opens `/proc/PID` as a directory descriptor, pinning the kernel's `struct pid` so that
 /// subsequent reads relative to it cannot cross onto a reused PID.
-pub fn dir_open(pid: linux.pid_t) ?linux.fd_t {
+pub fn directory_open(pid: linux.pid_t) ?linux.fd_t {
     assert(pid > 0);
     const path = std.mem.printSentinel(&path_buffer, "/proc/{d}", .{pid}, 0) catch unreachable;
     assert(path.len < path_buffer.len);
@@ -108,14 +110,18 @@ pub const FilePrefix = struct {
     truncated: bool,
 };
 
-/// Reads the beginning of `name` inside `dir_fd` into `buffer`, keeping the prefix when the file
-/// is longer than `buffer` (for /proc/PID/cmdline). Null when the file cannot be opened or read.
-pub fn file_read_prefix_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?FilePrefix {
-    assert(dir_fd >= 0);
+/// Reads the beginning of `name` inside `directory_fd` into `buffer`, keeping the prefix when the
+/// file is longer than `buffer` (for /proc/PID/cmdline). Null when unreadable.
+pub fn file_read_prefix_at(
+    directory_fd: linux.fd_t,
+    name: [*:0]const u8,
+    buffer: []u8,
+) ?FilePrefix {
+    assert(directory_fd >= 0);
     assert(name[0] != '/');
     assert(buffer.len > 0);
 
-    const opened = linux.openat(dir_fd, name, .{
+    const opened = linux.openat(directory_fd, name, .{
         .ACCMODE = .RDONLY,
         .NOFOLLOW = true,
         .NONBLOCK = true,
@@ -149,14 +155,14 @@ pub fn file_read_prefix_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8
     return .{ .bytes = buffer[0..length], .truncated = false };
 }
 
-/// Reads the symbolic link target of `name` inside `dir_fd` into `buffer` (for /proc/PID/cwd).
+/// Reads the symbolic link target of `name` inside `directory_fd` into `buffer` (/proc/PID/cwd).
 /// Returns null when unreadable or when the target fills `buffer` and may have been cut short.
-pub fn readlink_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?[]const u8 {
-    assert(dir_fd >= 0);
+pub fn readlink_at(directory_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?[]const u8 {
+    assert(directory_fd >= 0);
     assert(name[0] != '/');
     assert(buffer.len > 0);
 
-    const got = linux.readlinkat(dir_fd, name, buffer.ptr, buffer.len);
+    const got = linux.readlinkat(directory_fd, name, buffer.ptr, buffer.len);
     if (linux.errno(got) != .SUCCESS) return null;
     if (got == 0) return null;
     if (got >= buffer.len) return null;
@@ -164,17 +170,17 @@ pub fn readlink_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) ?[]con
     return buffer[0..got];
 }
 
-fn file_read_at(dir_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) FileRead {
+fn file_read_at(directory_fd: linux.fd_t, name: [*:0]const u8, buffer: []u8) FileRead {
     assert(buffer.len > 0);
-    if (dir_fd == linux.AT.FDCWD) {
+    if (directory_fd == linux.AT.FDCWD) {
         assert(name[0] == '/');
     } else {
-        assert(dir_fd >= 0);
+        assert(directory_fd >= 0);
         assert(name[0] != '/');
     }
 
     // Neither a symbolic link nor a FIFO in place of a file can redirect the read, or hang it.
-    const opened = linux.openat(dir_fd, name, .{
+    const opened = linux.openat(directory_fd, name, .{
         .ACCMODE = .RDONLY,
         .NOFOLLOW = true,
         .NONBLOCK = true,
@@ -217,13 +223,13 @@ pub fn stat_read(pid: linux.pid_t) ?Stat {
 }
 
 /// The stat inside a `/proc/PID` directory descriptor; its name points into this module's buffer.
-pub fn stat_read_at(dir_fd: linux.fd_t) ?Stat {
-    const text = dir_file_read(dir_fd, "stat") orelse return null;
+pub fn stat_read_at(directory_fd: linux.fd_t) ?Stat {
+    const text = directory_file_read(directory_fd, "stat") orelse return null;
     return stat_parse(text);
 }
 
-pub fn status_read_at(dir_fd: linux.fd_t) ?Status {
-    const text = dir_file_read(dir_fd, "status") orelse return null;
+pub fn status_read_at(directory_fd: linux.fd_t) ?Status {
+    const text = directory_file_read(directory_fd, "status") orelse return null;
     return status_parse(text);
 }
 
@@ -233,14 +239,14 @@ pub fn cgroup_read(pid: linux.pid_t) ?[]const u8 {
 }
 
 /// The cgroup line inside a `/proc/PID` directory descriptor, pointing into this module's buffer.
-pub fn cgroup_read_at(dir_fd: linux.fd_t) ?[]const u8 {
-    return dir_file_read(dir_fd, "cgroup");
+pub fn cgroup_read_at(directory_fd: linux.fd_t) ?[]const u8 {
+    return directory_file_read(directory_fd, "cgroup");
 }
 
-fn dir_file_read(dir_fd: linux.fd_t, comptime name: [:0]const u8) ?[]const u8 {
+fn directory_file_read(directory_fd: linux.fd_t, comptime name: [:0]const u8) ?[]const u8 {
     comptime assert(name.len <= "cgroup".len);
-    assert(dir_fd >= 0);
-    return switch (file_read_at(dir_fd, name, &file_buffer)) {
+    assert(directory_fd >= 0);
+    return switch (file_read_at(directory_fd, name, &file_buffer)) {
         .ok => |text| text,
         .missing, .failed => null,
     };
@@ -425,31 +431,35 @@ test stat_parse {
     try std.testing.expectEqual(null, stat_parse(long_name));
 }
 
-test "dir_open: reads cgroup, status and stat from this test's pinned /proc directory" {
+test "directory_open: reads cgroup, status and stat from this test's pinned /proc directory" {
     // Opens this test process's /proc/PID directory descriptor and reads all three files through
     // openat, verifying the pinned read path works end to end.
-    const dir_fd = dir_open(linux.getpid()).?;
-    defer _ = linux.close(dir_fd);
-    try std.testing.expect(cgroup_read_at(dir_fd) != null);
-    try std.testing.expect(status_read_at(dir_fd) != null);
-    try std.testing.expect(stat_read_at(dir_fd) != null);
+    const directory_fd = directory_open(linux.getpid()).?;
+    defer _ = linux.close(directory_fd);
+    try std.testing.expect(cgroup_read_at(directory_fd) != null);
+    try std.testing.expect(status_read_at(directory_fd) != null);
+    try std.testing.expect(stat_read_at(directory_fd) != null);
 
     // Prefix read distinguishes an exact-fit buffer from a truncated one; readlink_at reads cwd.
-    var full_buf: [4096]u8 = undefined;
-    const full = file_read_prefix_at(dir_fd, "cmdline", &full_buf).?;
+    var full_buffer: [4096]u8 = undefined;
+    const full = file_read_prefix_at(directory_fd, "cmdline", &full_buffer).?;
     try std.testing.expect(full.bytes.len > 1);
     try std.testing.expect(!full.truncated);
-    var exact_buf: [4096]u8 = undefined;
-    const exact = file_read_prefix_at(dir_fd, "cmdline", exact_buf[0..full.bytes.len]).?;
+    var exact_buffer: [4096]u8 = undefined;
+    const exact = file_read_prefix_at(directory_fd, "cmdline", exact_buffer[0..full.bytes.len]).?;
     try std.testing.expectEqualSlices(u8, full.bytes, exact.bytes);
     try std.testing.expect(!exact.truncated);
-    var short_buf: [4096]u8 = undefined;
-    const short = file_read_prefix_at(dir_fd, "cmdline", short_buf[0 .. full.bytes.len - 1]).?;
+    var short_buffer: [4096]u8 = undefined;
+    const short = file_read_prefix_at(
+        directory_fd,
+        "cmdline",
+        short_buffer[0 .. full.bytes.len - 1],
+    ).?;
     try std.testing.expectEqualSlices(u8, full.bytes[0 .. full.bytes.len - 1], short.bytes);
     try std.testing.expect(short.truncated);
 
-    var cwd_buf: [linux.PATH_MAX]u8 = undefined;
-    const cwd = readlink_at(dir_fd, "cwd", &cwd_buf).?;
+    var cwd_buffer: [linux.PATH_MAX]u8 = undefined;
+    const cwd = readlink_at(directory_fd, "cwd", &cwd_buffer).?;
     try std.testing.expect(cwd.len > 0);
     try std.testing.expectEqual('/', cwd[0]);
 }

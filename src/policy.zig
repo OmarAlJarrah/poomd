@@ -114,10 +114,12 @@ pub fn memory_assess(options: struct {
     const available_scaled = @as(u128, options.available_bytes_next) * 100;
     const threshold_scaled = @as(u128, memory.ram_bytes_total) * options.available_percent_low;
     const free_bytes = memory.free_bytes();
-    const free_bytes_fallen = if (options.free_bytes_peak) |peak|
-        peak >= free_bytes and peak - free_bytes >= options.fall_bytes_min
-    else
-        false;
+    var free_bytes_fallen = false;
+    if (options.free_bytes_peak) |peak| {
+        // The peak is the most seen before this check: memory may have risen above it since,
+        // which is no fall.
+        if (peak >= free_bytes) free_bytes_fallen = peak - free_bytes >= options.fall_bytes_min;
+    }
     const assessment = Assessment{
         .low = available_scaled < threshold_scaled,
         .near = available_scaled < threshold_scaled * 2,
