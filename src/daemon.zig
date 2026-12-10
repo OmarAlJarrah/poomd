@@ -105,12 +105,22 @@ pub fn DaemonType(
             request: u64,
             /// When to ask, if no notification is on screen or on its way.
             ask_due_ms: u64,
-            /// Members ended since the question on screen was written.
+            /// Members ended, or were first seen stopped, since the question on screen was written.
             text_stale: bool,
+            /// True when the latest sent question went out before every member was seen stopped.
+            asked_unstopped: bool,
 
             pub fn name_slice(group: *const Group) []const u8 {
                 assert(group.members.count > 0);
                 return group.members.buffer[0].process.name_slice();
+            }
+
+            pub fn all_stopped_seen(group: *const Group) bool {
+                assert(group.members.count > 0);
+                for (group.members.slice()) |*member| {
+                    if (!member.stopped_seen) return false;
+                }
+                return true;
             }
         };
 
@@ -237,7 +247,10 @@ pub fn DaemonType(
                         return;
                     const group = daemon.groups.get(index);
                     group.notification_id = 0;
-                    if (group.request == 0) group.text_stale = false;
+                    if (group.request == 0) {
+                        group.text_stale = false;
+                        group.asked_unstopped = false;
+                    }
                     group.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
@@ -282,6 +295,7 @@ pub fn DaemonType(
                 group.notification_id = 0;
                 group.request = 0;
                 group.text_stale = false;
+                group.asked_unstopped = false;
                 group.ask_due_ms = ask_due_ms;
             }
             for (daemon.groups.slice()) |*group| {
@@ -462,6 +476,7 @@ pub fn DaemonType(
                     .request = 0,
                     .ask_due_ms = now_ms,
                     .text_stale = false,
+                    .asked_unstopped = false,
                 });
                 group_slot.* = new_index;
                 break :index new_index;
@@ -507,9 +522,13 @@ pub fn DaemonType(
                     daemon.group_end(index);
                     continue;
                 }
-                if (members_changed) {
-                    if (group.notification_id != 0 or group.request != 0) {
-                        group.text_stale = true;
+                if (group.notification_id != 0 or group.request != 0) {
+                    if (members_changed) group.text_stale = true;
+                    if (group.asked_unstopped) {
+                        if (group.all_stopped_seen()) {
+                            group.asked_unstopped = false;
+                            group.text_stale = true;
+                        }
                     }
                 }
                 if (group.request != 0) continue;
@@ -632,6 +651,7 @@ pub fn DaemonType(
                 daemon.state_dirty = true;
             }
             group.text_stale = false;
+            group.asked_unstopped = false;
             group.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
             assert(group.ask_due_ms > now_ms);
         }
@@ -650,6 +670,7 @@ pub fn DaemonType(
                 assert(request > 0);
                 group.request = request;
                 group.text_stale = false;
+                group.asked_unstopped = !group.all_stopped_seen();
             } else {
                 log.info("could not ask about {s}; asking again later", .{group.name_slice()});
                 daemon.group_ask_later(index, now_ms);
@@ -715,6 +736,7 @@ pub fn DaemonType(
                         .request = 0,
                         .ask_due_ms = 0,
                         .text_stale = false,
+                        .asked_unstopped = false,
                     };
                     group.members.push(member);
                     restored_ids[daemon.groups.count] = notification_id;

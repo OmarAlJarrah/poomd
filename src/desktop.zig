@@ -17,6 +17,7 @@ const log = @import("log.zig");
 const notifications = @import("dbus/notifications.zig");
 const policy = @import("policy.zig");
 const process = @import("linux/process.zig");
+const process_describe = @import("linux/process_describe.zig");
 const process_scan = @import("linux/process_scan.zig");
 const procfs = @import("linux/procfs.zig");
 const question = @import("question.zig");
@@ -86,6 +87,9 @@ pub const Desktop = struct {
     events: BoundedArrayType(Event, wait_wakes_max * notifications.wait_messages_max),
     cgroups: [policy.slices_admitted.len][]const u8,
     cgroup_buffers: [policy.slices_admitted.len][cgroup_length_max]u8,
+    /// Value of HOME at startup, for shortening working directories to "~".
+    home: ?[]const u8,
+    describe_buffers: [question.members_max]process_describe.Buffers,
     question_buffers: question.Buffers,
 
     pub const effects = EffectsType(Desktop){
@@ -114,6 +118,7 @@ pub const Desktop = struct {
         }
         desktop.client = client;
         desktop.events = .empty;
+        desktop.home = if (std.c.getenv("HOME")) |value| std.mem.span(value) else null;
         desktop.filter = .{
             .uid = uid,
             .pid_own = linux.getpid(),
@@ -231,7 +236,24 @@ pub const Desktop = struct {
             assert(subject.process.identity.pid != desktop.filter.pid_own);
             assert(subject.process.name_length > 0);
         }
-        const text = question.text_write(subjects, memory, &desktop.question_buffers);
+        var descriptions: [question.members_max]question.Description = undefined;
+        for (
+            subjects,
+            descriptions[0..subjects.len],
+            desktop.describe_buffers[0..subjects.len],
+        ) |*subject, *description, *buffers| {
+            description.* = process_describe.describe(subject.process.identity, .{
+                .stopped = subject.stopped_seen,
+                .home = desktop.home,
+                .cgroups_admitted = desktop.filter.cgroups_admitted,
+            }, buffers);
+        }
+        const text = question.text_write(
+            subjects,
+            descriptions[0..subjects.len],
+            memory,
+            &desktop.question_buffers,
+        );
         const menu: []const notifications.Action = if (subjects.len == 1)
             &actions_single
         else
