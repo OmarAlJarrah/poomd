@@ -600,10 +600,10 @@ test "run_with: reports extra records and fits nested PATH_MAX - 1 path with 128
     for (0..dir_ends.len - 1) |_| {
         const remaining = path_length_max - length;
         if (remaining <= 256) break;
-        const segment_len = @min(241, remaining - 2);
+        const segment_length = @min(241, remaining - 2);
         path_buffer[length] = '/';
-        @memset(path_buffer[length + 1 ..][0 .. segment_len - 1], 'a');
-        length += segment_len;
+        @memset(path_buffer[length + 1 ..][0 .. segment_length - 1], 'a');
+        length += segment_length;
         path_buffer[length] = 0;
         assert(linux.errno(linux.mkdir(@ptrCast(&path_buffer), 0o700)) == .SUCCESS);
         dir_ends[dir_count] = length;
@@ -621,19 +621,19 @@ test "run_with: reports extra records and fits nested PATH_MAX - 1 path with 128
     defer _ = linux.unlink(path);
 
     var file_buffer: [12 * 1024]u8 = undefined;
-    var file_len: usize = 0;
+    var file_length: usize = 0;
     const spared_line = std.fmt.comptimePrint(
         "spared {d} {d} {d} fifteen_letters\n",
         .{ std.math.maxInt(linux.pid_t), std.math.maxInt(u64), std.math.maxInt(u64) },
     );
     for (0..state_file.records_max + 2) |_| {
-        @memcpy(file_buffer[file_len..][0..spared_line.len], spared_line);
-        file_len += spared_line.len;
+        @memcpy(file_buffer[file_length..][0..spared_line.len], spared_line);
+        file_length += spared_line.len;
     }
     const malformed_line = "bad line\n";
-    @memcpy(file_buffer[file_len..][0..malformed_line.len], malformed_line);
-    file_len += malformed_line.len;
-    test_file_write(path, file_buffer[0..file_len]);
+    @memcpy(file_buffer[file_length..][0..malformed_line.len], malformed_line);
+    file_length += malformed_line.len;
+    test_file_write(path, file_buffer[0..file_length]);
 
     FakeProc.spared_state = .stopped;
     FakeProc.memory = .{

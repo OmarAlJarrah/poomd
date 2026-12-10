@@ -207,7 +207,7 @@ const StatePathResult = union(enum) {
     too_long,
 };
 
-fn env_slice(name: [*:0]const u8) ?[]const u8 {
+fn environment_slice(name: [*:0]const u8) ?[]const u8 {
     const value = std.c.getenv(name) orelse return null;
     return std.mem.span(value);
 }
@@ -229,7 +229,7 @@ fn state_path_format(
 /// Runs `poomd status` without locking memory, opening the bus, signalling, or writing files.
 fn status_command() noreturn {
     var path_buffer: [linux.PATH_MAX - ".new".len]u8 = undefined;
-    const path = switch (state_path_format(env_slice("XDG_RUNTIME_DIR"), &path_buffer)) {
+    const path = switch (state_path_format(environment_slice("XDG_RUNTIME_DIR"), &path_buffer)) {
         .valid => |path| path,
         .unset => {
             status.write_fd(linux.STDERR_FILENO, "poomd status: XDG_RUNTIME_DIR is not set\n");
@@ -268,7 +268,7 @@ fn own_identity_read() process.Identity {
 fn config_read() Config {
     const Environment = struct {
         pub fn get(_: @This(), name: [*:0]const u8) ?[]const u8 {
-            return env_slice(name);
+            return environment_slice(name);
         }
     };
     const options = ParseOptions{ .test_switches = build_options.test_switches };
@@ -287,7 +287,7 @@ fn config_read() Config {
 /// Validates XDG_RUNTIME_DIR and formats the state file's paths before connecting to the bus, so
 /// a bad path fails at once rather than after waiting for the notification server.
 fn state_paths_init() void {
-    const runtime_raw = env_slice("XDG_RUNTIME_DIR");
+    const runtime_raw = environment_slice("XDG_RUNTIME_DIR");
     state_path = switch (state_path_format(runtime_raw, &state_path_buffer)) {
         .valid => |path| path,
         .unset => exit(.desktop_missing, "XDG_RUNTIME_DIR is not set", .{}),
