@@ -15,7 +15,10 @@ and talks to the notification server through libsystemd's sd-bus.
 | `zig build -Doptimize=ReleaseSafe -Dtest-switches=true` | A build for the integration tests, which reads `POOMD_ONLY_CGROUP` and `POOMD_TEST_ANSWER`. Never install it. |
 
 `zig build test` must pass before every commit. It also compiles the executable: Zig analyzes
-only the code a build reaches, and the tests do not reach `main`.
+only the code a build reaches, and the tests do not reach `main`. CI
+(`.github/workflows/test.yml`) runs it on every pull request and on `main`, in Debug and in
+ReleaseSafe, and compiles the build for the integration tests. A check that `zig build test`
+gains runs there with no change to the workflow.
 
 ## Layout
 
