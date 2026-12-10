@@ -260,11 +260,10 @@ pub const Desktop = struct {
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        const reply = notifications.reply_read(message orelse return 0) orelse return 0;
-        assert(reply.cookie > 0);
         assert(userdata != null);
         const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
-        desktop.client.pending_finish(reply.cookie);
+        const reply = desktop.client.reply_take(message) orelse return 0;
+        assert(reply.cookie > 0);
         event_record(userdata, .{ .notify_reply = .{
             .request = reply.cookie,
             .notification_id = reply.notification_id,

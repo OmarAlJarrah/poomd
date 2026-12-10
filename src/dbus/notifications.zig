@@ -187,16 +187,19 @@ pub const Client = struct {
         return cookie;
     }
 
-    /// Releases the sd-bus slot owned for an answered `notify_send` call.
-    pub fn pending_finish(client: *Client, cookie: u64) void {
-        assert(cookie > 0);
+    /// The reply to a `notify_send` call, inside the callback it was sent with; null when it
+    /// names no call. The call's slot is released first, by the slot sd-bus is dispatching, so
+    /// that a reply that cannot be read still frees its place in `pending`.
+    pub fn reply_take(client: *Client, message: ?*Message) ?Reply {
+        const slot = sd_bus.sd_bus_get_current_slot(client.bus);
         for (client.pending.slice(), 0..) |entry, index| {
-            if (entry.cookie != cookie) continue;
+            if (entry.slot != slot) continue;
             const removed = client.pending.swap_remove(@intCast(index));
+            assert(removed.slot == slot);
             _ = sd_bus.sd_bus_slot_unref(removed.slot);
-            assert(removed.cookie == cookie);
-            return;
+            break;
         }
+        return reply_read(message orelse return null);
     }
 
     /// Shows a notification and waits until the server took it, returning its ID: for the last
@@ -370,7 +373,7 @@ fn notify_append(message: *Message, notification: *const Notification) bool {
 }
 
 /// The reply to `notify_send`, or null when it names no call.
-pub fn reply_read(message: *Message) ?Reply {
+fn reply_read(message: *Message) ?Reply {
     var cookie: u64 = 0;
     if (sd_bus.sd_bus_message_get_reply_cookie(message, &cookie) < 0) return null;
     if (cookie == 0) return null;

@@ -77,6 +77,7 @@ pub extern "c" fn sd_bus_call_async(
     usec: u64,
 ) c_int;
 pub extern "c" fn sd_bus_slot_unref(slot: ?*Slot) ?*Slot;
+pub extern "c" fn sd_bus_get_current_slot(bus: *Bus) ?*Slot;
 pub extern "c" fn sd_bus_error_free(bus_error: *Error) void;
 
 // The stand-in notification server's side: owning a name, serving an object, replying, and
