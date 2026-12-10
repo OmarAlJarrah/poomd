@@ -110,6 +110,11 @@ pub const quit_grace_ms = 5 * std.time.ms_per_s;
 /// How long after a quitting process's deadline a restart still honours the user's Quit answer.
 pub const quit_restore_window_ms = 60 * std.time.ms_per_s;
 
+comptime {
+    assert(quit_grace_ms > 0);
+    assert(quit_restore_window_ms >= quit_grace_ms);
+}
+
 pub const QuitVerdict = enum { wait, quit, kill_late, kill_growing };
 
 pub const QuitCheck = struct {
@@ -829,7 +834,7 @@ test reported_growth_bytes {
     );
 
     // Saturates cleanly when two reported growths exceed u64 max.
-    const huge_procs = [_]Process{
+    const huge_processes = [_]Process{
         process_test(1, 1, std.math.maxInt(u64) - 10),
         process_test(2, 2, std.math.maxInt(u64) - 10),
     };
@@ -839,6 +844,6 @@ test reported_growth_bytes {
     };
     try testing.expectEqual(
         std.math.maxInt(u64),
-        reported_growth_bytes(.{ .reported = &huge_reported, .processes = &huge_procs }),
+        reported_growth_bytes(.{ .reported = &huge_reported, .processes = &huge_processes }),
     );
 }
