@@ -304,8 +304,8 @@ pub const Desktop = struct {
         userdata: ?*anyopaque,
         _: ?*notifications.Error,
     ) callconv(.c) c_int {
-        const has_owner = notifications.owner_read(message orelse return 0) orelse return 0;
-        event_record(userdata, if (has_owner) .server_started else .server_stopped);
+        assert(message != null);
+        event_record(userdata, .server_change);
         return 0;
     }
 };

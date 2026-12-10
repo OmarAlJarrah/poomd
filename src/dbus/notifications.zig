@@ -401,15 +401,3 @@ pub fn closed_read(message: *Message) ?u32 {
     if (notification_id == 0) return null;
     return notification_id;
 }
-
-/// Whether a NameOwnerChanged signal for the notification server reports a new owner on the bus;
-/// null when the message is unreadable or names another service.
-pub fn owner_read(message: *Message) ?bool {
-    var name: [*:0]const u8 = undefined;
-    var old_owner: [*:0]const u8 = undefined;
-    var new_owner: [*:0]const u8 = undefined;
-    const read = sd_bus.sd_bus_message_read(message, "sss", &name, &old_owner, &new_owner);
-    if (read <= 0) return null;
-    if (!std.mem.eql(u8, std.mem.span(name), destination)) return null;
-    return new_owner[0] != 0;
-}

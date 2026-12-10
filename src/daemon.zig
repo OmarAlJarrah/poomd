@@ -216,25 +216,24 @@ pub fn DaemonType(
                     pause.ask_due_ms = now_ms + daemon.config.notification_repeat_ms;
                     daemon.state_dirty = true;
                 },
-                .server_started => daemon.server_reset(now_ms),
-                .server_stopped => {
-                    daemon.server_reset(now_ms + daemon.config.notification_repeat_ms);
-                },
+                .server_change => daemon.server_change(now_ms),
             }
         }
 
-        /// Clears on-screen notification state after the notification server starts or stops,
-        /// scheduling the next question at `ask_due_ms`.
-        fn server_reset(daemon: *Daemon, ask_due_ms: u64) void {
+        /// The notification server started or stopped, so no notification of poomd's is on
+        /// screen: each pause is asked about again at once. A question on its way stays on its
+        /// way. The bus holds a call made while no server runs, starts one through D-Bus
+        /// activation, and delivers the call to it; it answers a call to a server that left with
+        /// an error, which reschedules the question. Asking again would show it twice.
+        fn server_change(daemon: *Daemon, now_ms: u64) void {
             for (daemon.pauses.slice_mutable()) |*pause| {
-                if (pause.notification_id != 0) daemon.state_dirty = true;
-                pause.notification_id = 0;
-                pause.request = 0;
-                pause.ask_due_ms = ask_due_ms;
-            }
-            for (daemon.pauses.slice()) |*pause| {
-                assert(pause.notification_id == 0);
-                assert(pause.request == 0);
+                // A reply sets the notification and ends the request together.
+                if (pause.request != 0) assert(pause.notification_id == 0);
+                if (pause.notification_id != 0) {
+                    pause.notification_id = 0;
+                    daemon.state_dirty = true;
+                }
+                pause.ask_due_ms = now_ms;
             }
         }
 

@@ -348,44 +348,49 @@ test "an answer whose signal fails keeps the process paused, and asks again late
     try testing.expectEqual(0, daemon.pauses.count);
 }
 
-test "after the notification server stops and restarts, the question is asked once on start" {
-    // Clearing an active notification marks the state file dirty; a subsequent server event when
-    // no notification ID is on screen does not rewrite the file needlessly.
+test "a server change takes the question off the screen, and asks it once more at once" {
+    // The server stops, then starts again through the call that asks once more, as D-Bus
+    // activation does: the reply to that call is the question on screen, not one to close.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
     tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
 
-    // Server stops: notification state clears without firing a Notify while no server runs.
     daemon.state_dirty = false;
-    tick_with(&daemon, .server_stopped, 1500);
-    try testing.expect(daemon.state_dirty);
-    try testing.expectEqual(1, simulation.request_last);
+    tick_with(&daemon, .server_change, 1500);
+    try testing.expect(daemon.state_dirty); // Notification 7 is no longer recorded.
+    try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
-    try testing.expectEqual(0, daemon.pauses.get(0).request);
 
-    // Server comes back: asked again at once, once, without dirtying state again until replied.
+    // The server that the call started: the call stays on its way, and nothing is recorded.
     daemon.state_dirty = false;
-    tick_with(&daemon, .server_started, 2000);
+    tick_with(&daemon, .server_change, 2000);
     try testing.expect(!daemon.state_dirty);
     try testing.expectEqual(2, simulation.request_last);
     try testing.expectEqual(2, daemon.pauses.get(0).request);
-    try testing.expectEqual(0, daemon.pauses.get(0).notification_id);
+
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 2, .notification_id = 8 } }, 2500);
+    try testing.expectEqual(8, daemon.pauses.get(0).notification_id);
+    try testing.expect(!simulation.closed(8));
+    try testing.expectEqual(2, simulation.request_last);
 }
 
-test "a notification server that stops and stays down is retried after the repeat interval" {
-    // Without a follow-up server_started event, poomd retries once the repeat interval elapses so
-    // a D-Bus-activatable notification server can still be brought back.
+test "a question that failed as the server left is asked again when a server starts" {
+    // The server leaves with question 1 unanswered: the bus answers it with an error, which waits
+    // the repeat interval, but a server that starts meanwhile is asked at once.
     var simulation = Simulation.empty;
     var daemon: Daemon = undefined;
     try scenario_pause(&simulation, &daemon);
-    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = 7 } }, 1000);
 
-    tick_with(&daemon, .server_stopped, 1500);
-    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms - 1);
+    tick_with(&daemon, .server_change, 1000);
     try testing.expectEqual(1, simulation.request_last);
-    daemon.tick(&.{}, 1500 + config_test.notification_repeat_ms);
+    tick_with(&daemon, .{ .notify_reply = .{ .request = 1, .notification_id = null } }, 1000);
+    daemon.tick(&.{}, 2000);
+    try testing.expectEqual(1, simulation.request_last);
+
+    tick_with(&daemon, .server_change, 3000);
     try testing.expectEqual(2, simulation.request_last);
+    try testing.expectEqual(2, daemon.pauses.get(0).request);
 }
 
 test "a notification closed unanswered is asked again after the repeat interval" {
