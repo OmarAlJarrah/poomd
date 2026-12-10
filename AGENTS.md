@@ -13,9 +13,13 @@ and talks to the notification server through libsystemd's sd-bus.
 | `zig build test` | Runs the unit tests, the style checks in `src/tidy.zig` and `zig fmt --check`. |
 | `zig build -Doptimize=ReleaseSafe --prefix ~/.local` | Installs poomd and its user unit. ReleaseSafe keeps the assertions. |
 | `zig build -Doptimize=ReleaseSafe -Dtest-switches=true` | A build for the integration tests, which reads `POOMD_ONLY_CGROUP` and `POOMD_TEST_ANSWER`. Never install it. |
+| `zig build integration` | Builds the integration tests' grower and stand-in notification server into `zig-out/bin`. Never installed with poomd. |
 
 `zig build test` must pass before every commit. It also compiles the executable: Zig analyzes
-only the code a build reaches, and the tests do not reach `main`.
+only the code a build reaches, and the tests do not reach `main`. CI
+(`.github/workflows/test.yml`) runs it on every pull request and on `main`, in Debug and in
+ReleaseSafe, and compiles the build for the integration tests. A check that `zig build test`
+gains runs there with no change to the workflow.
 
 ## Layout
 
@@ -33,6 +37,8 @@ Small blocks, each with one job and its own tests.
 | `src/state_file.zig` | The state file's records, line format, atomic save and load. |
 | `src/event.zig` | What the bus callbacks record for the next tick. |
 | `src/log.zig` | One line on standard error, silent in tests. |
+| `src/integration_grower.zig` | The integration tests' grower, which refuses to run without a cap on its memory and swap. |
+| `src/integration_notifications.zig` | The integration tests' stand-in notification server, for a private bus. |
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
 | `src/dbus/` | `sd_bus` (the C declarations) and `notifications` (a generic client). |
 | `src/stdx/` | `bounded_array`, the one container. |
@@ -58,6 +64,8 @@ Prefer a failed build to a runtime check. What poomd already checks while compil
 - `poomd.service`'s `RestartPreventExitStatus` lists exactly the permanent `Exit` codes
   (`main.zig` embeds the unit).
 - The target's Linux is at least 5.3, for `pidfd_open` (`linux/process.zig`).
+- The system monitor that `desktop.zig` opens is the one `policy.name_monitor` protects: its
+  program's name, as the kernel cuts it to 15 characters.
 - The test switches, which answer without asking, exist only in a build with `-Dtest-switches`:
   `config.parse` takes the choice as a `comptime` option, so a build for users does not contain
   the code, and refuses to run when the variables are set.
@@ -73,8 +81,9 @@ code is kept true by review.
 CachyOS and Arch Linux with KDE Plasma come first; Debian and Ubuntu may follow. Keep the
 assumptions about the platform where they are listed here, so that a port changes few places:
 
-- **Plasma.** The system monitor's command (`desktop.zig`'s `monitor_argv`) and its 15-character
-  name among `policy.names_protected`. The notification server is any freedesktop one.
+- **Plasma.** The system monitor's program (`desktop.zig`'s `monitor_program`) and its
+  15-character name, `policy.name_monitor`, which the build holds to it. The notification server
+  is any freedesktop one.
 - **systemd.** A user manager with `app.slice`, `background.slice` and `session.slice`, under
   `/user.slice/user-UID.slice/user@UID.service/` in cgroup v2; libsystemd's sd-bus. Arch ships
   `libsystemd.so` in `systemd-libs`; Debian needs `libsystemd-dev` to link. The unit's sandboxing
@@ -127,12 +136,17 @@ file under `src/` (new files are picked up automatically):
   `*_test.zig`; build.zig and the tests check with `expect`, not `assert`. Add assertions where
   there is an invariant, never to meet the count.
 - `main.zig`'s test block imports every file, or Zig would compile none of its tests.
+- Code names every function that has a body, outside comments and literals, or Zig would never
+  compile it. `main` and `build`, which what runs them calls, are exempt, and so are exported
+  functions, which Zig compiles anyway. Names are matched by their text across the tree, so a
+  function passes when code says its name for anything: another function, a field, a variable.
 - Function and file names are `snake_case`; a function that returns a type is TitleCase ending
   in `Type`.
 - Comments have a space after the slashes, after code too. Tidy finds a comment as the compiler
   does, outside string and character literals.
 - No TODO, FIXME, XXX or HACK markers: do it now, or not at all.
-- No dynamic allocation outside `tidy.zig`.
+- No dynamic allocation outside `tidy.zig`. The integration grower maps the memory it exists to
+  take with `mmap`, which no rule names.
 - `zig fmt --check` passes.
 
 When tidy is wrong, fix tidy, with a test for the case it missed; do not work around it.
@@ -205,7 +219,8 @@ rests on one of those.
   plants are the standing form of this.
 - **A check that runs is not a check that reaches.** Zig analyzes only the code a build reaches,
   so a function nothing calls is not even type-checked, and a file `main.zig` does not import
-  loses its tests. Show that a check meets the input it exists for before you claim what it
+  loses its tests. Tidy finds a function that no code names, but not one named only by code that
+  nothing reaches. Show that a check meets the input it exists for before you claim what it
   covers.
 - **Scope a result narrowly, a defect widely.** A planted defect proves something about the site
   it was planted at: name the site. A defect belongs to its mechanism: sweep every site of it. A
@@ -229,16 +244,23 @@ without one fills RAM at gigabytes a second. Where systemd-oomd runs, it then ki
 terminal application the test runs in, every window of it; where it does not, the desktop
 freezes until the kernel's OOM killer acts.
 
-1. Build for tests: `zig build -Doptimize=ReleaseSafe -Dtest-switches=true`.
-2. Start a private bus (`dbus-daemon --session --address=unix:path=...`) and a stand-in
-   notification server on it that owns `org.freedesktop.Notifications`, answers Notify, and can
-   emit ActionInvoked itself. Only the name's owner can press a button now: `busctl emit` from
-   another connection is ignored, which is the point.
+1. Build for tests, `zig build -Doptimize=ReleaseSafe -Dtest-switches=true --prefix $DIR`, and
+   the tools, `zig build integration --prefix $DIR`, with `$DIR` a scratch directory. Put
+   `$DIR/bin` first on `PATH`: the steps below name the programs without a directory.
+2. Start a private bus, `dbus-daemon --session --address=unix:path=$DIR/bus`, and wait for its
+   socket. On it, run the stand-in notification server, `integration-notifications KEY
+   REPLY_DELAY_MS PRESS_AFTER_MS`: it owns `org.freedesktop.Notifications`, answers each Notify
+   `REPLY_DELAY_MS` late, and presses `KEY` (`kill`, `resume`, or `none` for no press)
+   `PRESS_AFTER_MS` later. It never takes the name from a server that owns it, as the desktop's
+   does while it runs, but it cannot tell the desktop's bus with that server down from a private
+   one. Only the name's owner can press a button: `busctl emit` from another connection is
+   ignored, which is the point.
 3. Run the grower in a capped scope whose name contains `probe-poomd`:
-   `systemd-run --user --scope --slice=app.slice --unit=probe-poomd-1 -p MemoryMax=3G -p MemorySwapMax=0 python3 -I grower.py`,
-   where `grower.py` appends 100 MiB every 0.1 s up to 2 GiB, then holds. For a slow leak, 8 MiB
-   every 0.5 s: poomd must pause it within the window. For workers alike, three growers in three
-   scopes: poomd must pause all three in one interval.
+   `systemd-run --user --scope --slice=app.slice --unit=probe-poomd-1 -p MemoryMax=3G -p MemorySwapMax=0 integration-grower 100 200 2048`,
+   which takes 100 MiB every 0.2 s up to 2 GiB, then holds. It refuses to run unless its cgroup
+   caps both memory and swap. For a slow leak, `8 500 2048`: poomd must pause it within the
+   window. For workers alike, three growers in three scopes: poomd must pause all three in one
+   interval. Start it after poomd says it is watching, so that poomd sees it grow.
 4. Run poomd with `POOMD_ONLY_CGROUP=probe-poomd`, so that it touches nothing else, and
    `POOMD_LOW_PERCENT=99` so that it acts at once. `POOMD_TEST_ANSWER=kill` or `resume` answers
    without a notification; poomd refuses `POOMD_TEST_ANSWER` without `POOMD_ONLY_CGROUP`.
@@ -251,8 +273,10 @@ freezes until the kernel's OOM killer acts.
    start poomd, and check that it adopts it. Include a stopped process outside the probe cgroup:
    poomd must leave it alone.
 7. For the question itself, leave `POOMD_TEST_ANSWER` unset and let the stand-in server press a
-   button, after a reply slower than any timeout. A client that does not own the name must not
-   be able to press one.
+   button: `kill 0 2000`, then `resume 8000 1000`, a reply slower than the 5 s call timeout.
+   With `none 0 0`, a client that does not own the name, `busctl --address=... emit
+   /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us 1 kill`, must
+   leave the grower paused (state `T` in `/proc/PID/stat`).
 8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.
 
