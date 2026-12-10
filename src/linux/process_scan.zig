@@ -131,36 +131,50 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
 /// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal. It
 /// rejects the noncharacters, and every codepoint above ASCII that Unicode 16.0 counts as a
 /// control (Cc), a format character (Cf) or a line or paragraph separator (Zl, Zp): C1 controls
-/// such as 8-bit CSI, bidirectional controls, and characters that print as nothing. This lists
-/// those ranges, from the Unicode version that Python's unicodedata holds:
+/// such as 8-bit CSI, bidirectional controls, and characters that print as nothing. Those ranges
+/// come from the Unicode version that Python's unicodedata holds:
 /// `python3 -c 'import unicodedata as u; print([hex(c) for c in range(128, 0x110000)
 /// if u.category(chr(c)) in ("Cc", "Cf", "Zl", "Zp")])'`.
+///
+/// It rejects as well every codepoint that Unicode 17.0 counts as default-ignorable, which prints
+/// as nothing whatever its category: variation selectors, Hangul fillers, the combining grapheme
+/// joiner, and the codepoints kept for more of them. Those ranges come from Perl's tables, as
+/// start and end-plus-one pairs: `perl -MUnicode::UCD=prop_invlist -e 'printf "%X ", $_ for
+/// prop_invlist("Default_Ignorable_Code_Point")'`.
 fn codepoint_printable(codepoint: u21) bool {
     assert(codepoint >= 0x80);
     assert(codepoint <= 0x10FFFF);
     return switch (codepoint) {
         0x0080...0x009F => false, // C1 controls (NEL, CSI, ...).
         0x00AD => false, // Soft hyphen.
+        0x034F => false, // Combining grapheme joiner.
         0x0600...0x0605 => false, // Arabic number signs.
         0x061C => false, // Arabic letter mark.
         0x06DD => false, // Arabic end of ayah.
         0x070F => false, // Syriac abbreviation mark.
         0x0890...0x0891 => false, // Arabic pound and piastre marks above.
         0x08E2 => false, // Arabic disputed end of ayah.
-        0x180E => false, // Mongolian vowel separator.
+        0x115F...0x1160 => false, // Hangul choseong and jungseong fillers.
+        0x17B4...0x17B5 => false, // Khmer inherent vowels.
+        0x180B...0x180F => false, // Mongolian free variation selectors and vowel separator.
         0x200B...0x200F => false, // Zero-width spaces and joiners, directional marks.
         0x2028...0x202E => false, // Line and paragraph separators, bidirectional embeddings.
         // Word joiner, invisible operators, bidirectional isolates, deprecated format characters;
         // 0x2065 is unassigned.
         0x2060...0x206F => false,
+        0x3164 => false, // Hangul filler.
         0xFDD0...0xFDEF => false, // Noncharacters.
+        0xFE00...0xFE0F => false, // Variation selectors.
         0xFEFF => false, // Byte order mark, or zero-width no-break space.
+        0xFFA0 => false, // Halfwidth Hangul filler.
+        0xFFF0...0xFFF8 => false, // Unassigned, kept default-ignorable.
         0xFFF9...0xFFFB => false, // Interlinear annotation.
         0x110BD, 0x110CD => false, // Kaithi number signs.
         0x13430...0x1343F => false, // Egyptian hieroglyph format controls.
         0x1BCA0...0x1BCA3 => false, // Shorthand format controls.
         0x1D173...0x1D17A => false, // Musical symbol beams, ties, slurs and phrases.
-        0xE0001, 0xE0020...0xE007F => false, // Tags.
+        // Tags, the variation selectors supplement, and the rest kept default-ignorable.
+        0xE0000...0xE0FFF => false,
         else => (codepoint & 0xFFFE) != 0xFFFE, // The noncharacters that end each plane.
     };
 }
@@ -311,6 +325,16 @@ test name_sanitize {
         .{ .raw = "\xf3\xa0\x80\x81\xf3\xa0\x81\xbf", .name = "????????" }, // Tags.
         .{ .raw = "\xf0\x9d\x85\xba\xf0\x9d\x85\xbb", .name = "????\xf0\x9d\x85\xbb" }, // Beam.
         .{ .raw = "\xf0\x93\x90\xb0\xf0\x91\x82\xbd", .name = "????????" }, // Hieroglyph, Kaithi.
+        // Default-ignorable: five Hangul fillers, a name that would print as nothing.
+        .{
+            .raw = "\xe3\x85\xa4\xe3\x85\xa4\xe3\x85\xa4\xe3\x85\xa4\xe3\x85\xa4",
+            .name = "???????????????",
+        },
+        .{ .raw = "\xcd\x8f\xef\xb8\x8f", .name = "?????" }, // Grapheme joiner, selector 16.
+        .{ .raw = "\xe1\x85\x9f\xef\xbe\xa0", .name = "??????" }, // Choseong, halfwidth fillers.
+        .{ .raw = "\xe1\x9e\xb3\xe1\x9e\xb4", .name = "\xe1\x9e\xb3???" }, // Khmer: not, then.
+        .{ .raw = "\xe1\xa0\x8b\xe1\xa0\x90", .name = "???\xe1\xa0\x90" }, // Selector, digit.
+        .{ .raw = "\xef\xbf\xb0\xf3\xa0\x84\x80", .name = "???????" }, // Kept, selector 17.
         .{ .raw = "a\nb\x7f", .name = "a?b?" },
         .{ .raw = "\xff\xfe", .name = "??" },
         .{ .raw = "", .name = "?" },

@@ -13,7 +13,7 @@ pub const Event = union(enum) {
     server_change: struct { owner_left: bool },
 };
 
-/// The reply to a Notify call, by the call's cookie: the ID, or null on an error.
+/// The reply to a Notify call, by the call's request: the ID, or null on an error.
 pub const NotifyReply = struct {
     request: u64,
     notification_id: ?u32,

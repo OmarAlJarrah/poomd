@@ -111,9 +111,12 @@ Every change keeps these; each is there for a reason in the README.
   are sent asynchronously.
 - **Identity, not PID.** A process is its PID and start time. Signals go through a pidfd, after
   the start time is checked, so a reused PID is never signalled.
-- **Only the server answers.** The bus delivers ActionInvoked and NotificationClosed only from
-  the owner of `org.freedesktop.Notifications`: the match rules name it as the sender. Without
-  that, any client of the bus, a sandboxed one included, could press a button.
+- **Only the server answers.** poomd takes ActionInvoked and NotificationClosed only from the
+  owner of `org.freedesktop.Notifications`, and NameOwnerChanged only from the bus itself: each
+  callback checks the sender, which the bus stamps on every message. The match rules alone do
+  not: the bus delivers a signal sent to poomd alone whatever they say. Without the check, any
+  client of the bus, a sandboxed one included, could press a button, or name another owner and
+  have every answer ignored.
 - **Names are input.** A process names itself, with any bytes. `process_scan.name_sanitize`
   makes a name valid, printable UTF-8 where it is read, from /proc or from the state file, and
   the notification's body escapes it as markup.
@@ -278,7 +281,10 @@ freezes until the kernel's OOM killer acts.
    button: `kill 0 2000`, then `resume 8000 1000`, a reply slower than the 5 s call timeout.
    With `none 0 0`, a client that does not own the name, `busctl --address=... emit
    /org/freedesktop/Notifications org.freedesktop.Notifications ActionInvoked us 1 kill`, must
-   leave the grower paused (state `T` in `/proc/PID/stat`).
+   leave the grower paused (state `T` in `/proc/PID/stat`), broadcast and sent to poomd alone
+   with `--destination=`, poomd's unique name from `busctl --address=... list --unique`. So must
+   a NameOwnerChanged that names another owner, sent to poomd alone before it asks: with `kill 0
+   3000`, the server's own press must still kill.
 8. For the unit's sandbox, run poomd as a transient service with the unit's lines:
    `systemd-run --user --wait --pipe -p SystemCallFilter=@system-service ...`.
 
