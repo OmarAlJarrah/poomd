@@ -1,8 +1,12 @@
 //! A client of the desktop's notification server (org.freedesktop.Notifications), over sd-bus.
 //!
-//! A notification is sent asynchronously: its ID comes back through a callback, matched to the
-//! call by the call's cookie, as the server's signals do. Only `server_check` and `notify_call`
-//! wait for a reply, for use at startup and before exiting.
+//! A notification is sent asynchronously: its ID comes back through a callback, which finds
+//! its call by the slot sd-bus is dispatching and answers with the call's cookie. Only
+//! `server_check` and `notify_call` wait for a reply, for use at startup and before exiting.
+//!
+//! The client follows the name's owner, from the reply to `server_check` and then from the
+//! bus's NameOwnerChanged signals, so that a reply says whether the server that sent it still
+//! has the name.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -39,6 +43,19 @@ pub const Wait = enum { connected, disconnected };
 pub const Reply = struct {
     cookie: u64,
     notification_id: ?u32,
+    /// Whether the server that answered has the name now. Only that server's notifications can
+    /// be answered, since the bus delivers presses from the name alone, or closed by a call to
+    /// the name.
+    from_owner: bool,
+};
+
+/// A NameOwnerChanged signal for the notification server. Valid only during the callback that
+/// read it.
+pub const OwnerChange = struct {
+    /// Whether a server had the name before: the calls on their way went to it.
+    owner_left: bool,
+    /// The unique name of the server that has the name now; empty for none.
+    owner_new: []const u8,
 };
 
 pub const Invoked = struct {
@@ -53,6 +70,8 @@ pub const actions_max = 8;
 /// The most unanswered Notify calls kept in flight at once, bounding libsystemd's C-heap slots
 /// even if a broken notification server stops replying without leaving the bus.
 pub const pending_max = 32;
+/// The longest name the bus gives a connection, as the D-Bus specification limits every name.
+const owner_length_max = 255;
 
 const destination = "org.freedesktop.Notifications";
 const object_path = "/org/freedesktop/Notifications";
@@ -90,6 +109,11 @@ pub const Client = struct {
     call_timeout_us: u64,
     pending: BoundedArrayType(Pending, pending_max),
     match_slots: [3]?*sd_bus.Slot,
+    /// The unique name of the server that has the name, as the bus last said, while
+    /// `owner_known`; empty for none.
+    owner_buffer: [owner_length_max]u8,
+    owner_length: u8,
+    owner_known: bool,
 
     /// Connects to the user's session bus; null when there is none.
     pub fn open(call_timeout_us: u64) ?Client {
@@ -107,6 +131,9 @@ pub const Client = struct {
             .call_timeout_us = call_timeout_us,
             .pending = .empty,
             .match_slots = @splat(null),
+            .owner_buffer = undefined,
+            .owner_length = 0,
+            .owner_known = false,
         };
     }
 
@@ -125,8 +152,9 @@ pub const Client = struct {
     }
 
     /// Asks the server's name, which starts the server through D-Bus activation when it is not
-    /// running yet, and exercises the whole call path once.
-    pub fn server_check(client: *const Client) bool {
+    /// running yet, and exercises the whole call path once. The server that answers is the one
+    /// that has the name.
+    pub fn server_check(client: *Client) bool {
         var message_new: ?*Message = null;
         const created = sd_bus.sd_bus_message_new_method_call(
             client.bus,
@@ -151,7 +179,37 @@ pub const Client = struct {
             &fields[2],
             &fields[3],
         );
-        return read > 0;
+        if (read <= 0) return false;
+        const sender = sd_bus.sd_bus_message_get_sender(reply) orelse return false;
+        client.owner_set(std.mem.span(sender));
+        return true;
+    }
+
+    /// Follows the notification server's name to its new owner, from a NameOwnerChanged
+    /// signal. Unread, the change leaves the owner unknown.
+    pub fn owner_follow(client: *Client, change_read: ?OwnerChange) void {
+        if (change_read) |change| {
+            client.owner_set(change.owner_new);
+        } else {
+            client.owner_known = false;
+        }
+    }
+
+    /// An owner's name longer than the bus allows leaves the owner unknown, when every reply
+    /// counts as the owner's: one ignored for good would leave its question unasked.
+    fn owner_set(client: *Client, owner: []const u8) void {
+        client.owner_known = owner.len <= owner_length_max;
+        if (!client.owner_known) return;
+        @memcpy(client.owner_buffer[0..owner.len], owner);
+        client.owner_length = @intCast(owner.len);
+        assert(client.owner_length == owner.len);
+    }
+
+    fn owner_sent(client: *const Client, message: ?*Message) bool {
+        if (!client.owner_known) return true;
+        const sender = sd_bus.sd_bus_message_get_sender(message orelse return false) orelse
+            return false;
+        return std.mem.eql(u8, std.mem.span(sender), client.owner_buffer[0..client.owner_length]);
     }
 
     /// Sends a notification without waiting: returns the call's cookie, which the reply that
@@ -200,7 +258,11 @@ pub const Client = struct {
             assert(removed.cookie > 0);
             _ = sd_bus.sd_bus_slot_unref(removed.slot);
             const notification_id = if (message) |reply| reply_read(reply) else null;
-            return .{ .cookie = removed.cookie, .notification_id = notification_id };
+            return .{
+                .cookie = removed.cookie,
+                .notification_id = notification_id,
+                .from_owner = client.owner_sent(message),
+            };
         }
         return null;
     }
@@ -402,14 +464,14 @@ pub fn closed_read(message: *Message) ?u32 {
     return notification_id;
 }
 
-/// Whether a NameOwnerChanged signal says that a server had the name before; null when it is
+/// The change a NameOwnerChanged signal reports for the notification server; null when it is
 /// unreadable or names another service.
-pub fn owner_left_read(message: *Message) ?bool {
+pub fn owner_change_read(message: *Message) ?OwnerChange {
     var name: [*:0]const u8 = undefined;
     var owner_old: [*:0]const u8 = undefined;
     var owner_new: [*:0]const u8 = undefined;
     const read = sd_bus.sd_bus_message_read(message, "sss", &name, &owner_old, &owner_new);
     if (read <= 0) return null;
     if (!std.mem.eql(u8, std.mem.span(name), destination)) return null;
-    return owner_old[0] != 0;
+    return .{ .owner_left = owner_old[0] != 0, .owner_new = std.mem.span(owner_new) };
 }
