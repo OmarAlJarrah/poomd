@@ -12,6 +12,10 @@ const name_length_max = @import("linux/process_scan.zig").name_length_max;
 /// The desktop itself lives in session.slice, which is not here.
 pub const slices_admitted = [_][]const u8{ "app.slice", "background.slice" };
 
+/// The system monitor, which the question opens, as the kernel names plasma-systemmonitor in 15
+/// characters. desktop.zig holds it to the program it starts.
+pub const name_monitor = "plasma-systemmo";
+
 /// Terminals and multiplexers, as the kernel names them in at most 15 characters: pausing one
 /// would freeze every session inside it. A server that renames itself is listed by the name it
 /// takes ("tmux: server"), and a long name as the kernel cuts it ("gnome-terminal-" for
@@ -23,7 +27,7 @@ pub const names_protected = [_][]const u8{
     "gnome-terminal-",
     "kitty",
     "konsole",
-    "plasma-systemmo",
+    name_monitor,
     "ptyxis",
     "ptyxis-agent",
     "screen",

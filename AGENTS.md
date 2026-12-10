@@ -64,6 +64,8 @@ Prefer a failed build to a runtime check. What poomd already checks while compil
 - `poomd.service`'s `RestartPreventExitStatus` lists exactly the permanent `Exit` codes
   (`main.zig` embeds the unit).
 - The target's Linux is at least 5.3, for `pidfd_open` (`linux/process.zig`).
+- The system monitor that `desktop.zig` opens is the one `policy.name_monitor` protects: its
+  program's name, as the kernel cuts it to 15 characters.
 - The test switches, which answer without asking, exist only in a build with `-Dtest-switches`:
   `config.parse` takes the choice as a `comptime` option, so a build for users does not contain
   the code, and refuses to run when the variables are set.
@@ -79,8 +81,9 @@ code is kept true by review.
 CachyOS and Arch Linux with KDE Plasma come first; Debian and Ubuntu may follow. Keep the
 assumptions about the platform where they are listed here, so that a port changes few places:
 
-- **Plasma.** The system monitor's command (`desktop.zig`'s `monitor_argv`) and its 15-character
-  name among `policy.names_protected`. The notification server is any freedesktop one.
+- **Plasma.** The system monitor's program (`desktop.zig`'s `monitor_program`) and its
+  15-character name, `policy.name_monitor`, which the build holds to it. The notification server
+  is any freedesktop one.
 - **systemd.** A user manager with `app.slice`, `background.slice` and `session.slice`, under
   `/user.slice/user-UID.slice/user@UID.service/` in cgroup v2; libsystemd's sd-bus. Arch ships
   `libsystemd.so` in `systemd-libs`; Debian needs `libsystemd-dev` to link. The unit's sandboxing
