@@ -15,6 +15,11 @@ pub const Memory = struct {
     ram_bytes_total: u64,
     ram_bytes_available: u64,
     swap_bytes_free: u64,
+
+    /// RAM available plus swap free, saturated since the numbers are the kernel's.
+    pub fn free_bytes(memory: Memory) u64 {
+        return memory.ram_bytes_available +| memory.swap_bytes_free;
+    }
 };
 
 /// Fields 2, 3 and 22 of /proc/PID/stat.

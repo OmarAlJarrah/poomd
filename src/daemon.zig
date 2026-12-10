@@ -233,7 +233,7 @@ pub fn DaemonType(
                 log.info("could not read /proc/meminfo", .{});
                 return;
             };
-            const free_bytes = memory.ram_bytes_available + memory.swap_bytes_free;
+            const free_bytes = memory.free_bytes();
             const assessment = policy.memory_assess(.{
                 .memory = memory,
                 .available_bytes_next = daemon.available_project(memory, now_ms),
