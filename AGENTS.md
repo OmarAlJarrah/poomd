@@ -37,7 +37,6 @@ Small blocks, each with one job and its own tests.
 | `src/state_file.zig` | The state file's records, line format, atomic save and load. |
 | `src/event.zig` | What the bus callbacks record for the next tick. |
 | `src/log.zig` | One line on standard error, silent in tests. |
-| `src/readme.zig` | What README.md tells users that the code decides, checked while compiling. |
 | `src/integration_grower.zig` | The integration tests' grower, which refuses to run without a cap on its memory and swap. |
 | `src/integration_notifications.zig` | The integration tests' stand-in notification server, for a private bus. |
 | `src/linux/` | `procfs` (reads and parsers), `process` (identity, state, pidfd signals), `process_scan` (which processes qualify, and their names made safe), `clock`. |
@@ -70,11 +69,10 @@ Prefer a failed build to a runtime check. What poomd already checks while compil
   the code, and refuses to run when the variables are set.
 - Every buffer's size is derived from the longest thing it holds: formats, widest numbers,
   longest names.
-- The README agrees with the code (`readme.zig`, which embeds it): a row of its settings table
-  for each setting, with its default and range; a word in its list of terminals for each of
-  `policy.names_terminal`; and each default its sentences state. A figure there is written from
-  the code's value, never copied, so a change to the value fails the build until the README
-  follows.
+
+Documents are outside the build. No code reads README.md, AGENTS.md or any other document, for
+any reason, so that a change to prose never fails `zig build test`. What a document says of the
+code is kept true by review.
 
 ## Platform
 
@@ -82,7 +80,7 @@ CachyOS and Arch Linux with KDE Plasma come first; Debian and Ubuntu may follow.
 assumptions about the platform where they are listed here, so that a port changes few places:
 
 - **Plasma.** The system monitor's command (`desktop.zig`'s `monitor_argv`) and its 15-character
-  name, `policy.name_monitor`. The notification server is any freedesktop one.
+  name among `policy.names_protected`. The notification server is any freedesktop one.
 - **systemd.** A user manager with `app.slice`, `background.slice` and `session.slice`, under
   `/user.slice/user-UID.slice/user@UID.service/` in cgroup v2; libsystemd's sd-bus. Arch ships
   `libsystemd.so` in `systemd-libs`; Debian needs `libsystemd-dev` to link. The unit's sandboxing
@@ -187,6 +185,9 @@ These need a reader. Check each in your own diff before you commit.
 - **Back-of-the-envelope costs.** A change to what poomd reads, or how often, updates the cost
   sketch at the top of `src/main.zig`.
 - **Dependencies.** Zig, libc and libsystemd, nothing else. Tools are written in Zig.
+- **Documents follow the code.** A change to a default, a range, a protected name or a cost
+  updates what README.md and the cost sketch at the top of `src/main.zig` say of it, in the same
+  commit: nothing else checks them.
 - **Consistency is the last tiebreaker.** Clarity and simplicity come first: matching the
   surrounding code is no defence of what is unclear or wrong there.
 
@@ -215,9 +216,8 @@ rests on one of those.
   name is made safe where it is read from /proc and where it is read from the state file, so a
   fix to one is a fix to both.
 - **Derive counts; never maintain them.** A number or a list in prose goes stale, and no test
-  notices. Give the command that derives it, or hold it to the code at compile time, as
-  `readme.zig` does for the README. A figure that must be written down names the revision it was
-  measured at.
+  notices. Give the command that derives it. A figure that must be written down names the
+  revision it was measured at.
 
 ## Testing
 
