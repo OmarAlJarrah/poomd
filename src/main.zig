@@ -253,6 +253,17 @@ fn desktop_open(cgroup_required: []const u8) void {
         desktop.deinit();
         exit(.desktop_missing, "no notification server answered: poomd asks before it acts", .{});
     }
+    // The signals that came while poomd waited for the server, changes of owner among them,
+    // become events now, which the first tick applies before it asks anything. Read after it,
+    // a change older than the server's reply would count its questions as sent to a server
+    // that left, and have them asked twice.
+    switch (desktop.wait_until(clock.monotonic_ms())) {
+        .connected => {},
+        .disconnected => {
+            desktop.deinit();
+            exit(.disconnected, "lost the session bus", .{});
+        },
+    }
 }
 
 /// Locks poomd's memory, now and as it grows, or refuses to run: unlocked, poomd could be
