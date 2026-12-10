@@ -128,22 +128,40 @@ pub fn name_sanitize(raw: []const u8, name: *[name_length_max]u8) u8 {
     return @intCast(raw.len);
 }
 
-/// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal:
-/// rejects C1 controls (such as 8-bit CSI), line and paragraph separators, bidirectional
-/// controls, invisible format characters, and Unicode noncharacters.
+/// Whether a multibyte Unicode codepoint is safe to print in a notification and the journal. It
+/// rejects the noncharacters, and every codepoint above ASCII that Unicode 16.0 counts as a
+/// control (Cc), a format character (Cf) or a line or paragraph separator (Zl, Zp): C1 controls
+/// such as 8-bit CSI, bidirectional controls, and characters that print as nothing. This lists
+/// those ranges, from the Unicode version that Python's unicodedata holds:
+/// `python3 -c 'import unicodedata as u; print([hex(c) for c in range(128, 0x110000)
+/// if u.category(chr(c)) in ("Cc", "Cf", "Zl", "Zp")])'`.
 fn codepoint_printable(codepoint: u21) bool {
     assert(codepoint >= 0x80);
     assert(codepoint <= 0x10FFFF);
     return switch (codepoint) {
-        0x0080...0x009F => false, // C1 control characters (NEL, CSI, ...).
+        0x0080...0x009F => false, // C1 controls (NEL, CSI, ...).
         0x00AD => false, // Soft hyphen.
+        0x0600...0x0605 => false, // Arabic number signs.
         0x061C => false, // Arabic letter mark.
-        0x200B...0x200F => false, // Zero-width and directional marks.
-        0x2028...0x202E => false, // Line/paragraph separators and bidi overrides.
-        0x2060...0x2069 => false, // Word joiner, invisible operators, bidi isolates.
+        0x06DD => false, // Arabic end of ayah.
+        0x070F => false, // Syriac abbreviation mark.
+        0x0890...0x0891 => false, // Arabic pound and piastre marks above.
+        0x08E2 => false, // Arabic disputed end of ayah.
+        0x180E => false, // Mongolian vowel separator.
+        0x200B...0x200F => false, // Zero-width spaces and joiners, directional marks.
+        0x2028...0x202E => false, // Line and paragraph separators, bidirectional embeddings.
+        // Word joiner, invisible operators, bidirectional isolates, deprecated format characters;
+        // 0x2065 is unassigned.
+        0x2060...0x206F => false,
         0xFDD0...0xFDEF => false, // Noncharacters.
-        0xFEFF => false, // Byte order mark / zero-width no-break space.
-        else => (codepoint & 0xFFFE) != 0xFFFE, // Plane-ending noncharacters.
+        0xFEFF => false, // Byte order mark, or zero-width no-break space.
+        0xFFF9...0xFFFB => false, // Interlinear annotation.
+        0x110BD, 0x110CD => false, // Kaithi number signs.
+        0x13430...0x1343F => false, // Egyptian hieroglyph format controls.
+        0x1BCA0...0x1BCA3 => false, // Shorthand format controls.
+        0x1D173...0x1D17A => false, // Musical symbol beams, ties, slurs and phrases.
+        0xE0001, 0xE0020...0xE007F => false, // Tags.
+        else => (codepoint & 0xFFFE) != 0xFFFE, // The noncharacters that end each plane.
     };
 }
 
@@ -286,6 +304,13 @@ test name_sanitize {
         .{ .raw = "a\xe2\x80\xa8b", .name = "a???b" }, // Unicode line separator.
         .{ .raw = "a\xe2\x80\xaeb", .name = "a???b" }, // Right-to-left override.
         .{ .raw = "\xef\xbb\xbfa", .name = "???a" }, // Byte order mark.
+        .{ .raw = "\xd8\x80\xdc\x8f", .name = "????" }, // Arabic number sign, Syriac mark.
+        .{ .raw = "\xe1\xa0\x8e\xe2\x81\xaa", .name = "??????" }, // Mongolian, deprecated.
+        .{ .raw = "\xe2\x81\xaf\xe2\x81\xb0", .name = "???\xe2\x81\xb0" }, // Last, then not.
+        .{ .raw = "\xef\xbf\xb9\xef\xbf\xbc", .name = "???\xef\xbf\xbc" }, // Annotation, then not.
+        .{ .raw = "\xf3\xa0\x80\x81\xf3\xa0\x81\xbf", .name = "????????" }, // Tags.
+        .{ .raw = "\xf0\x9d\x85\xba\xf0\x9d\x85\xbb", .name = "????\xf0\x9d\x85\xbb" }, // Beam.
+        .{ .raw = "\xf0\x93\x90\xb0\xf0\x91\x82\xbd", .name = "????????" }, // Hieroglyph, Kaithi.
         .{ .raw = "a\nb\x7f", .name = "a?b?" },
         .{ .raw = "\xff\xfe", .name = "??" },
         .{ .raw = "", .name = "?" },
