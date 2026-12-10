@@ -235,7 +235,7 @@ pub const Desktop = struct {
         const callback = notify_reply_callback;
         const request = desktop.client.notify_send(&notification, desktop, callback) orelse
             return null;
-        assert(request > 0); // A cookie, which sd-bus counts from 1.
+        assert(request > 0); // The client counts requests from 1.
         return request;
     }
 
@@ -269,9 +269,9 @@ pub const Desktop = struct {
         assert(userdata != null);
         const desktop: *Desktop = @ptrCast(@alignCast(userdata.?));
         const reply = desktop.client.reply_take(message) orelse return 0;
-        assert(reply.cookie > 0);
+        assert(reply.request > 0);
         event_record(userdata, .{ .notify_reply = .{
-            .request = reply.cookie,
+            .request = reply.request,
             .notification_id = reply.notification_id,
             .from_owner = reply.from_owner,
         } });
