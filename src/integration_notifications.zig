@@ -221,6 +221,7 @@ const Exit = enum(u8) {
     bus_missing = 3,
     name_taken = 4,
     disconnected = 5,
+    name_refused = 6,
 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -236,9 +237,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return @backingInt(Exit.bus_missing);
     }
     const bus = bus_opened.?;
-    if (sd_bus.sd_bus_request_name(bus, bus_name, 0) < 0) {
-        info("{s} is taken: point DBUS_SESSION_BUS_ADDRESS at a private bus", .{bus_name});
-        return @backingInt(Exit.name_taken);
+    const requested = sd_bus.sd_bus_request_name(bus, bus_name, 0);
+    if (requested < 0) {
+        // Without SD_BUS_NAME_QUEUE, EEXIST says that another connection owns the name; any
+        // other error is the bus refusing it, as its policy may.
+        if (requested == -@as(c_int, @backingInt(std.os.linux.E.EXIST))) {
+            info("{s} is taken: point DBUS_SESSION_BUS_ADDRESS at a private bus", .{bus_name});
+            return @backingInt(Exit.name_taken);
+        }
+        info("could not own {s} (errno {d})", .{ bus_name, -requested });
+        return @backingInt(Exit.name_refused);
     }
     assert(settings.reply_delay_ms <= delay_ms_max);
     server_one = .{
