@@ -105,7 +105,8 @@ applies sets the priority:
    **P3** when a port needs it, **P4** for polish.
 3. **An invariant broken**: a run shows poomd breaking one of AGENTS.md's design invariants, as
    killing without an answer, pausing a process outside the admitted slices or a protected one,
-   signalling a reused PID, or obeying a client that does not own the server's name. **P0**.
+   signalling a reused PID, or obeying a client that does not own the server's name. **P0**. Acting
+   late or not at all breaks "Act early" too, but the next two rules rank it.
 4. **Its job undone**: on the first platform, poomd misses a runaway it should pause, pauses the
    wrong process, cannot be answered, crashes or will not start. **P1**.
 5. **Its job done worse**: it acts later or more often than it should, costs more than the cost
