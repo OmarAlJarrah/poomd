@@ -85,6 +85,11 @@ pub const quit_grace_ms = 5 * std.time.ms_per_s;
 /// How long after a quitting process's deadline a restart still honours the user's Quit answer.
 pub const quit_restore_window_ms = 60 * std.time.ms_per_s;
 
+comptime {
+    assert(quit_grace_ms > 0);
+    assert(quit_restore_window_ms >= quit_grace_ms);
+}
+
 pub const QuitVerdict = enum { wait, quit, kill_late, kill_growing };
 
 pub const QuitCheck = struct {

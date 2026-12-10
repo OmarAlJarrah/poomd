@@ -273,9 +273,10 @@ freezes until the kernel's OOM killer acts.
    then is paused a second time. For Quit's 5 s grace period, start a grower under a shell that
    ignores SIGTERM (`trap '' TERM`) and verify poomd kills it after 5 s.
 6. For a restart, stop a process in a probe scope with `kill -STOP`, write its line to the state
-   file (`paused PID START SIZE NOTIFICATION NAME`, with START field 22 of `/proc/PID/stat`),
-   start poomd, and check that it adopts it. Include a stopped process outside the probe cgroup:
-   poomd must leave it alone.
+   file (`paused PID START SIZE NOTIFICATION NAME`, with START field 22 of `/proc/PID/stat`) or
+   add a `quitting PID START SIZE DEADLINE_MS NAME` line (with monotonic `DEADLINE_MS` ahead or
+   within 60 s past), start poomd, and check that it adopts or finishes it. Include a stopped
+   process outside the probe cgroup: poomd must leave it alone.
 7. For the question itself, leave `POOMD_TEST_ANSWER` unset and let the stand-in server press a
    button: `quit 0 2000`, then `resume 8000 1000`, a reply slower than the 5 s call timeout.
    Verify the server logs a follow-up Notify without actions after the press and close. With

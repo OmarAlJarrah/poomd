@@ -114,6 +114,8 @@ pub fn DaemonType(
             deadline_ms: u64,
             /// The answered group this process belongs to, or 0 when restored after a restart.
             ending_key: u32,
+            /// Set once SIGKILL succeeded, while waiting for exit to free memory before noting.
+            killed: ?policy.QuitVerdict,
         };
 
         pub const Ending = struct {
@@ -890,6 +892,7 @@ pub fn DaemonType(
                 .size_bytes_start = entry.size_bytes,
                 .deadline_ms = now_ms + policy.quit_grace_ms,
                 .ending_key = ending_key.*,
+                .killed = null,
             });
             return .tracked;
         }
@@ -914,9 +917,16 @@ pub fn DaemonType(
                 index -= 1;
                 assert(index < daemon.quitting.count);
                 const entry = daemon.quitting.get(index);
+                const size_now = effects.process_size(daemon.context, entry.process.identity);
+                if (entry.killed) |kill_verdict| {
+                    assert(kill_verdict != .wait);
+                    assert(kill_verdict != .quit);
+                    if (size_now == null) daemon.quitting_remove(index, kill_verdict, memory);
+                    continue;
+                }
                 const verdict = policy.quit_verdict(.{
                     .size_bytes_start = entry.size_bytes_start,
-                    .size_bytes_now = effects.process_size(daemon.context, entry.process.identity),
+                    .size_bytes_now = size_now,
                     .now_ms = now_ms,
                     .deadline_ms = entry.deadline_ms,
                     .growth_bytes_min = daemon.config.growth_bytes_min,
@@ -927,9 +937,7 @@ pub fn DaemonType(
                         log.info("{s} (PID {d}) quit", .{
                             entry.process.name_slice(), entry.process.identity.pid,
                         });
-                        const removed = daemon.quitting.swap_remove(index);
-                        daemon.state_dirty = true;
-                        daemon.ending_record(removed.ending_key, .quit, memory);
+                        daemon.quitting_remove(index, .quit, memory);
                     },
                     .kill_late, .kill_growing => {
                         daemon.quitting_kill(index, verdict, memory);
@@ -949,6 +957,7 @@ pub fn DaemonType(
             assert(verdict != .wait);
             assert(verdict != .quit);
             const entry = daemon.quitting.get(index);
+            assert(entry.killed == null);
             const identity = entry.process.identity;
             const name = entry.process.name_slice();
             if (effects.process_signal(daemon.context, identity, .kill)) {
@@ -961,19 +970,29 @@ pub fn DaemonType(
                         name, identity.pid,
                     });
                 }
-                const removed = daemon.quitting.swap_remove(index);
-                daemon.state_dirty = true;
-                daemon.ending_record(removed.ending_key, verdict, memory);
+                // Wait until exit frees memory before sampling available RAM for the outcome note.
+                entry.killed = verdict;
                 return;
             }
             if (effects.process_state(daemon.context, identity) == .gone) {
                 log.info("{s} (PID {d}) quit", .{ name, identity.pid });
-                const removed = daemon.quitting.swap_remove(index);
-                daemon.state_dirty = true;
-                daemon.ending_record(removed.ending_key, .quit, memory);
+                daemon.quitting_remove(index, .quit, memory);
                 return;
             }
             log.info("could not kill {s} (PID {d}); trying again", .{ name, identity.pid });
+        }
+
+        fn quitting_remove(
+            daemon: *Daemon,
+            index: u32,
+            verdict: policy.QuitVerdict,
+            memory: ?procfs.Memory,
+        ) void {
+            assert(index < daemon.quitting.count);
+            assert(verdict != .wait);
+            const removed = daemon.quitting.swap_remove(index);
+            daemon.state_dirty = true;
+            daemon.ending_record(removed.ending_key, verdict, memory);
         }
 
         fn ending_record(
@@ -1154,21 +1173,25 @@ pub fn DaemonType(
             if (daemon.member_find_identity(entry.identity)) return; // Paused wins.
             if (daemon.quitting_find_identity(entry.identity)) return; // Listed twice.
             if (effects.process_state(daemon.context, entry.identity) == .gone) return;
+            daemon.spared_remove(entry.identity);
 
             const name = entry.name_slice();
             if (options.deadline_ms > options.now_ms) {
                 if (daemon.quitting.full()) {
-                    _ = effects.process_signal(daemon.context, entry.identity, .kill);
-                    log.info("quitting table is full on restore; killed {s} (PID {d})", .{
-                        name, entry.identity.pid,
-                    });
+                    if (daemon.quitting_restore_kill(entry)) {
+                        log.info("quitting table is full on restore; killed {s} (PID {d})", .{
+                            name, entry.identity.pid,
+                        });
+                    }
                     return;
                 }
+                assert(daemon.spared_find(entry.identity) == null);
                 daemon.quitting.push(.{
                     .process = entry.*,
                     .size_bytes_start = entry.size_bytes,
                     .deadline_ms = options.deadline_ms,
                     .ending_key = 0, // Group from the previous run is gone; end without a note.
+                    .killed = null,
                 });
                 log.info("still quitting from before: {s} (PID {d})", .{
                     name, entry.identity.pid,
@@ -1176,15 +1199,29 @@ pub fn DaemonType(
                 return;
             }
             if (options.now_ms - options.deadline_ms <= policy.quit_restore_window_ms) {
-                _ = effects.process_signal(daemon.context, entry.identity, .kill);
-                log.info("{s} (PID {d}) did not quit before restart; killed it", .{
-                    name, entry.identity.pid,
-                });
+                if (daemon.quitting_restore_kill(entry)) {
+                    log.info("{s} (PID {d}) did not quit before restart; killed it", .{
+                        name, entry.identity.pid,
+                    });
+                }
                 return;
             }
             log.info("dropping stale quit record for {s} (PID {d})", .{
                 name, entry.identity.pid,
             });
+        }
+
+        fn quitting_restore_kill(daemon: *Daemon, entry: *const Process) bool {
+            assert(entry.identity.pid > 0);
+            assert(entry.name_length > 0);
+            if (effects.process_signal(daemon.context, entry.identity, .kill)) return true;
+            const name = entry.name_slice();
+            if (effects.process_state(daemon.context, entry.identity) == .gone) {
+                log.info("{s} (PID {d}) quit", .{ name, entry.identity.pid });
+            } else {
+                log.info("could not kill {s} (PID {d})", .{ name, entry.identity.pid });
+            }
+            return false;
         }
 
         fn spare_restore(daemon: *Daemon, entry: *const Process) void {
@@ -1201,6 +1238,7 @@ pub fn DaemonType(
         fn spare(daemon: *Daemon, entry: *const Process) void {
             assert(entry.identity.pid > 0);
             assert(entry.name_length > 0);
+            assert(!daemon.quitting_find_identity(entry.identity));
             if (daemon.spared_find(entry.identity)) |index| {
                 daemon.spared.get(index).* = entry.*;
                 daemon.state_dirty = true;
