@@ -3,8 +3,11 @@
 //! system monitor's command, and in the monitor's name among the protected processes.
 //!
 //! The bus callbacks run inside a wait, and record events, which the next tick applies. They
-//! act on nothing: they only keep the client's own books, the slot of a call answered and the
-//! owner of the server's name, so that the client can tell the next reply's server.
+//! act on nothing: they only keep books, which the loop reads once they are done. The client
+//! keeps the slot of a call answered and the owner of the server's name, so that it can tell
+//! the next reply's server, and the notifications that a server without the name showed, which
+//! it closes after the pass; the desktop counts the button presses it refused, and logs them
+//! once a wait.
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -106,9 +106,11 @@ Every change keeps these; each is there for a reason in the README.
 - **Fixed memory, locked.** No allocation at all. Every buffer is static, with a size checked at
   compile time. `mlockall` failing is a refusal to run, not a warning.
 - **Its own pace.** Bus callbacks record events in a bounded queue, and the tick applies them.
-  A callback acts on nothing: beyond its event, it keeps only the client's books, the slot of a
-  call answered and the owner of the server's name. Nothing in the loop blocks: notifications
-  are sent asynchronously.
+  A callback acts on nothing: beyond its event, it keeps only books, which the loop reads once
+  the callbacks are done. They are the client's, the slot of a call answered, the owner of the
+  server's name and a notification to close at a server that has left the name, and the desktop's
+  count of the button presses it refused. Nothing in the loop blocks: notifications are sent
+  asynchronously.
 - **Identity, not PID.** A process is its PID and start time. Signals go through a pidfd, after
   the start time is checked, so a reused PID is never signalled.
 - **Only the server answers.** poomd takes ActionInvoked and NotificationClosed only from the
